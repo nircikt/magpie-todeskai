@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.2 — 2026-12-07
+
+按你给的 magpie-msmoli 样式，把功能做成**插件选项开关**（设置 → 插件选项里直接显示，像「自动喜欢」那样）：
+
+- `auth.options` 加两个开关：`auto_daily_signin`（自动签到领积分，默认开）、`auto_tasks`（自动任务领积分，默认关）
+- 卸载并删除了独立的 `magpie-todeskai-points` 插件和 GitHub 仓库（hosted page 方案因 magpie 单包不能同时有 provider 和 page，体验又差，已放弃）
+- 一个包搞定，Repo 仍是 `nircikt/magpie-todeskai`
+
 ## 0.8.1 — 2026-12-07
 
 拆包修复 hosted page 导致的 provider 消失问题：

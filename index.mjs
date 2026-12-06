@@ -129,6 +129,25 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
       icon: "https://www.todeskai.com/favicon.svg",
       maxConcurrency: 2,
 
+      // magpie 自动把这些渲染成「插件选项」里的开关（同 magpie-msmoli 的「自动喜欢」）。
+      // 选项值由 magpie 传进插件函数第二个参数（pluginOptions[key]）。
+      options: [
+        {
+          key: "auto_daily_signin",
+          label: "自动签到领积分",
+          description:
+            "每日自动签到 + 领取每日积分（当日有效约 200 分）；由 magpie 按时调度，与 magpie 内置签到开关二选一即可。",
+          default: true,
+        },
+        {
+          key: "auto_tasks",
+          label: "自动任务领积分",
+          description:
+            "自动完成可自动化的新手任务（上传图片/PDF、累计对话、直接可领任务），完成后在用量卡显示本次加分。",
+          default: false,
+        },
+      ],
+
       methods: [
         {
           type: "api",
