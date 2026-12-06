@@ -81,6 +81,14 @@ void (async () => {
     return node
   }
 
+  // magpie 的面板在 DOM 之后就绪；在普通浏览器里直接打开时等 DOMContentLoaded。
+  try {
+    if (magpie && magpie.ready) await magpie.ready
+  } catch {}
+  if (document.readyState === "loading") {
+    await new Promise((resolve) => document.addEventListener("DOMContentLoaded", resolve, { once: true }))
+  }
+
   const root = document.getElementById("root")
   const section = (title, nodes) => {
     const wrap = el("div", "tk")
