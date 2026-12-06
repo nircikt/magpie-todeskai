@@ -28,7 +28,9 @@ export function bearerHeaders(token, extra = {}) {
 
 // 统一请求：返回已经拆掉外层 {code,data} 的 data；业务错误抛 TodeskError。
 export async function request(base, path, { token, method = "GET", body, query, signal, timeoutMs = 30000, headers } = {}) {
-  const url = new URL(path, base)
+  // ⚠ base 常带路径前缀（…/aiApi），必须拼在尾斜杠后面，否则会被开头的 "/" 丢掉
+  const baseUrl = new URL(String(base).endsWith("/") ? base : `${base}/`)
+  const url = new URL(String(path || "").replace(/^\//, ""), baseUrl)
   for (const [key, value] of Object.entries(query || {})) {
     if (value === undefined || value === null || value === "") continue
     url.searchParams.set(key, String(value))

@@ -34,10 +34,19 @@ const provider = plugin.provider
 
 check("入口导出插件函数", () => assert.equal(typeof TodeskPlugin, "function"))
 check("provider id 是 todeskai", () => assert.equal(provider.id, "todeskai"))
-check("有一个粘贴令牌的登录方法", () => {
-  const method = auth.methods.find((entry) => entry.type === "api")
-  assert.ok(method, "缺 api 登录方法")
-  assert.equal(method.prompts[0].key, "token")
+check("登录方法 ≥3 条（粘贴 / 客户端导入 / 浏览器粘贴）", () => {
+  const methods = auth.methods
+  assert.ok(methods.length >= 3, `只有 ${methods.length} 条`)
+  for (const method of methods) {
+    assert.equal(typeof method.authorize, "function")
+    assert.ok(method.label)
+  }
+})
+
+await checkAsync("假令牌 completeLogin 必须返回 failed（登录态读取）", async () => {
+  const result = await _internal.completeLogin({ token: "bogus-token-probe-0001", refreshToken: "" }, "测试")
+  assert.equal(result.type, "failed")
+  assert.ok(result.error.length > 0)
 })
 
 await checkAsync("config 钩子写入 provider", async () => {

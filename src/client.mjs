@@ -1,0 +1,450 @@
+// 从本机 ToDesk AI 客户端导入登录态。
+//
+// 为什么可行（取证见 docs/protocol.md §5）：
+//   · 客户端是 Tauri + WebView2，加载 https://ai.todeskai.com/client-ai/chatbox；
+//   · 网页端把登录态存进 localStorage，键名实测为 `ToDesk-Token-AI`（access）与
+//     `Refresh-Token-AI`（refresh）——壳注入 {token, refresh_token} 后由网页端落盘；
+//   · WebView2 的 localStorage 落在一个 LevelDB 里（同 Chromium 格式），
+//     位置形如 `%LOCALAPPDATA%\<app>\EBWebView\Default\Local Storage\leveldb\*.log`。
+//
+// 只读、不写。优先读 LevelDB；找不到再扫客户端进程内存（marvis 同款 ReadProcessMemory）。
+// 两个都失败 → 明确报错，绝不编造令牌。
+
+import { readdirSync, readFileSync, statSync } from "node:fs"
+import { join } from "node:path"
+import { TodeskError } from "./errors.mjs"
+
+export const ACCESS_KEY = "ToDesk-Token-AI"
+export const REFRESH_KEY = "Refresh-Token-AI"
+export const ORIGIN = "ai.todeskai.com"
+
+const PROCESS_NAMES = ["ToDeskAI_Desktop.exe", "ToDeskAI.exe", "zagent.exe"]
+
+/** 找所有名字带 todesk 的本地数据目录（LevelDB 大概率在其中之一） */
+export function candidateRoots({ localAppData = process.env.LOCALAPPDATA, appData = process.env.APPDATA } = {}) {
+  const roots = []
+  for (const base of [localAppData, appData]) {
+    if (!base) continue
+    let entries = []
+    try {
+      entries = readdirSync(base, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory() && /todesk/i.test(entry.name)) roots.push(join(base, entry.name))
+    }
+  }
+  return roots
+}
+
+/** 目录下所有 LevelDB 的 *.log（深度 ≤6，路径里含 leveldb） */
+export function findLeveldbLogs(root, maxDepth = 6) {
+  const out = []
+  const walk = (dir, depth) => {
+    if (depth > maxDepth) return
+    let entries = []
+    try {
+      entries = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) walk(full, depth + 1)
+      else if (entry.name.endsWith(".log") && /leveldb/i.test(dir)) out.push(full)
+    }
+  }
+  walk(root, 0)
+  return out
+}
+
+// ---------- LevelDB .log 解析 ----------
+//
+// 记录头：crc32c_masked(4 LE) + length(2 LE) + type(1)。
+// type: 1=Full 2=First 3=Middle 4=Last；payload 是 WriteBatch：
+//   seq(8 LE) + count(varint32) + entries
+//   entry：keyLen(varint32) key valLen(varint32) value
+// internal key = userKey + 8 字节 trailer（seq7 + type1），读出来丢掉。
+
+const CRC_POLY = 0x82f63b78 // CRC32C (Castagnoli)
+
+export function crc32c(bytes, init = 0xffffffff) {
+  let crc = init >>> 0
+  for (const byte of bytes) {
+    crc ^= byte
+    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ (CRC_POLY & -(crc & 1))
+  }
+  // CRC-32C 标准（RFC 3720）带最终 XOR："123456789" → 0xE3069283
+  return (crc ^ 0xffffffff) >>> 0
+}
+
+export function crcMask(crc) {
+  return ((crc >>> 15) | (crc << 17)) + 0xa282ead8 >>> 0
+}
+
+function varint32(buffer, offset) {
+  let result = 0
+  let shift = 0
+  while (offset < buffer.length && shift <= 28) {
+    const byte = buffer[offset]
+    offset += 1
+    result |= (byte & 0x7f) << shift
+    if ((byte & 0x80) === 0) return { value: result >>> 0, offset }
+    shift += 7
+  }
+  return { value: -1, offset }
+}
+
+/** 把一个 .log 文件解析成 {key, value} 列表（value 原样字节，交给上层解码） */
+export function parseLeveldbLog(buffer) {
+  const pairs = []
+  let offset = 0
+  const length = buffer.length
+
+  // 跨记录拼接（First/Middle/Last）
+  let continuation = null
+
+  while (offset + 7 <= length) {
+    const storedCrc = buffer.readUInt32LE(offset)
+    const recordLength = buffer.readUInt16LE(offset + 4)
+    const type = buffer[offset + 6]
+    if (recordLength === 0 || offset + 7 + recordLength > length) break
+
+    const payload = buffer.subarray(offset + 7, offset + 7 + recordLength)
+    // 校验：掩码 crc32c(header + payload)。不一致就当文件尾处理（Chromium 写的日志都是对的）
+    const header = buffer.subarray(offset + 4, offset + 7)
+    const expected = crcMask(crc32c(Buffer.concat([header, payload])))
+    if (expected !== storedCrc >>> 0) break
+
+    offset += 7 + recordLength
+
+    if (type === 2) {
+      continuation = { parts: [payload] }
+      continue
+    }
+    if (type === 3 && continuation) {
+      continuation.parts.push(payload)
+      continue
+    }
+    if (type === 4 && continuation) {
+      continuation.parts.push(payload)
+      const batch = Buffer.concat(continuation.parts)
+      continuation = null
+      collectBatch(batch, pairs)
+      continue
+    }
+    if (type === 1) {
+      collectBatch(payload, pairs)
+    }
+  }
+  return pairs
+}
+
+function collectBatch(batch, pairs) {
+  let offset = 8 // seq，跳过
+  if (offset > batch.length) return
+  const count = varint32(batch, offset)
+  if (count.value < 0 || count.value > 100000) return
+  offset = count.offset
+
+  for (let index = 0; index < count.value; index++) {
+    const keyLength = varint32(batch, offset)
+    if (keyLength.value < 0 || keyLength.offset + keyLength.value > batch.length) return
+    offset = keyLength.offset
+    // ⚠ internal key 的长度**已包含** 8 字节 trailer，这里不能再 +8
+    const keyBytes = batch.subarray(offset, offset + keyLength.value)
+    offset += keyLength.value
+
+    const valueLength = varint32(batch, offset)
+    if (valueLength.value < 0 || valueLength.offset + valueLength.value > batch.length) return
+    offset = valueLength.offset
+    const valueBytes = batch.subarray(offset, offset + valueLength.value)
+    offset += valueLength.value
+
+    pairs.push({ key: keyBytes, value: valueBytes })
+  }
+}
+
+/** 从 value 里解出可打印文本：先试 utf8，再试 utf16le（localStorage 值是 UTF-16） */
+export function decodeValue(bytes) {
+  if (!bytes || !bytes.length) return ""
+  // Chromium 的 localStorage value 常带 varint 长度前缀，先试跳过 0–4 字节
+  for (let skip = 0; skip <= 4; skip++) {
+    if (skip >= bytes.length) break
+    const utf16 = bytes.subarray(skip).toString("utf16le")
+    if (isPlausibleText(utf16)) return utf16
+  }
+  const utf8 = bytes.toString("utf8")
+  return isPlausibleText(utf8) ? utf8 : ""
+}
+
+function isPlausibleText(text) {
+  if (!text || text.length < 8) return false
+  let ascii = 0
+  for (const char of text) {
+    const code = char.charCodeAt(0)
+    if (code === 0 || (code < 0x20 && code !== 0x09)) return false
+    if (code >= 0x20 && code <= 0x7e) ascii += 1
+  }
+  // 令牌是纯 ASCII；容忍少量非 ASCII（如说明文字），但主体必须像 ASCII 文本
+  return ascii / text.length > 0.9
+}
+
+/** 从解析出的键值对里抠 {token, refreshToken} */
+export function tokensFromPairs(pairs) {
+  let token = ""
+  let refreshToken = ""
+
+  for (const pair of pairs) {
+    const keyText = pair.key.toString("latin1")
+    if (!keyText.includes(ORIGIN)) continue
+    if (keyText.includes(ACCESS_KEY)) {
+      const decoded = decodeValue(pair.value)
+      if (decoded && isTokenish(decoded)) token = decoded.trim()
+    }
+    if (keyText.includes(REFRESH_KEY)) {
+      const decoded = decodeValue(pair.value)
+      if (decoded && decoded.trim()) refreshToken = decoded.trim()
+    }
+  }
+  return { token, refreshToken }
+}
+
+export function isTokenish(text) {
+  // 至少 32 字符、无空白、无控制字符
+  return /^[A-Za-z0-9_\-\.=+]{32,}$/.test(String(text).trim())
+}
+
+/** 扫描候选目录，返回 {token, refreshToken, source} */
+export function readFromClientDisk() {
+  const roots = candidateRoots()
+  const seen = []
+  for (const root of roots) {
+    const logs = findLeveldbLogs(root)
+    for (const logPath of logs) {
+      let buffer
+      try {
+        buffer = readFileSync(logPath)
+      } catch {
+        continue
+      }
+      if (buffer.length < 32) continue
+      const pairs = parseLeveldbLog(buffer)
+      const found = tokensFromPairs(pairs)
+      if (found.token || found.refreshToken) {
+        return { ...found, source: logPath }
+      }
+      seen.push(logPath)
+    }
+  }
+  return { token: "", refreshToken: "", source: "", seenLogs: seen.length }
+}
+
+export async function clientLoginAvailable() {
+  try {
+    const roots = candidateRoots()
+    for (const root of roots) {
+      if (findLeveldbLogs(root).length) return true
+    }
+  } catch {
+    // 磁盘读不到不阻断，交给内存扫描判断
+  }
+  return (await findClientPids()).length > 0
+}
+
+// ---------- 内存扫描兜底（marvis 同款思路，Windows 专属） ----------
+
+import { execFileSync } from "node:child_process"
+
+export function findClientPids() {
+  const pids = []
+  for (const name of PROCESS_NAMES) {
+    try {
+      const out = execFileSync("tasklist", ["/FI", `IMAGENAME eq ${name}`, "/FO", "CSV", "/NH"], {
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 10_000,
+      })
+      for (const match of out.matchAll(/"[^"]+","(\d+)"/g)) pids.push(Number(match[1]))
+    } catch {
+      // 没装 / 没跑
+    }
+  }
+  return pids
+}
+
+/** 从内存文本里抠令牌（cookie 形态 / JSON 形态 / 键值形态都要认） */
+export function extractTokensFromText(text) {
+  if (!text) return { token: "", refreshToken: "" }
+  let token = ""
+  let refreshToken = ""
+
+  // JSON：{"token":"…","refresh_token":"…"}
+  const jsonToken = /"token"\s*:\s*"([^"]{20,})"/.exec(text)
+  if (jsonToken) token = jsonToken[1]
+  const jsonRefresh = /"refresh_token"\s*:\s*"([^"]{10,})"/.exec(text)
+  if (jsonRefresh) refreshToken = jsonRefresh[1]
+
+  // cookie / 键值形态：ToDesk-Token-AI=…;
+  if (!token) {
+    const cookieToken = new RegExp(`${ACCESS_KEY}\\s*[=:]\\s*"?([A-Za-z0-9_\\-\\.=+]{32,})`).exec(text)
+    if (cookieToken) token = cookieToken[1]
+  }
+  if (!refreshToken) {
+    const cookieRefresh = new RegExp(`${REFRESH_KEY}\\s*[=:]\\s*"?([A-Za-z0-9_\\-\\.=+]{20,})`).exec(text)
+    if (cookieRefresh) refreshToken = cookieRefresh[1]
+  }
+
+  return { token: token.trim(), refreshToken: refreshToken.trim() }
+}
+
+/** 全 ASCII 的 C# 内存扫描器（PowerShell 5.1 按 ANSI 读脚本，不能带中文） */
+const SCANNER_CS = `
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+
+public class TodeskMemScan
+{
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr OpenProcess(int access, bool inherit, int pid);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool ReadProcessMemory(IntPtr h, IntPtr addr, byte[] buf, int size, out IntPtr read);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern int VirtualQueryEx(IntPtr h, IntPtr addr, ref MBI mbi, int size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(IntPtr h);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MBI
+    {
+        public IntPtr BaseAddress;
+        public IntPtr AllocationBase;
+        public uint AllocationProtect;
+        public uint Pad1;
+        public IntPtr RegionSize;
+        public uint State;
+        public uint Protect;
+        public uint Type;
+        public uint Pad2;
+    }
+
+    private static bool Readable(uint p)
+    {
+        switch (p)
+        {
+            case 0x02: case 0x04: case 0x06: case 0x08:
+            case 0x20: case 0x40: case 0x80:
+            case 0x42: case 0x44: case 0x60: case 0x62: case 0x64:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    public static string Scan(int pid, string needle)
+    {
+        IntPtr h = OpenProcess(0x0410, false, pid);
+        if (h == IntPtr.Zero) return string.Empty;
+
+        StringBuilder sb = new StringBuilder();
+        long addr = 0;
+        MBI mbi = new MBI();
+        const long MAX_REGION = 64L * 1024 * 1024;
+
+        while (VirtualQueryEx(h, new IntPtr(addr), ref mbi, Marshal.SizeOf(typeof(MBI))) != 0)
+        {
+            long size = (long)mbi.RegionSize;
+            if (mbi.State == 0x1000 && size > 0 && size < MAX_REGION && Readable(mbi.Protect))
+            {
+                byte[] buf = new byte[size];
+                IntPtr read;
+                if (ReadProcessMemory(h, new IntPtr(addr), buf, (int)size, out read))
+                {
+                    string s = Encoding.UTF8.GetString(buf, 0, (int)read);
+                    if (s.IndexOf(needle, StringComparison.Ordinal) >= 0) sb.Append(s);
+                }
+            }
+            addr += size;
+            if (addr > 0x7FFFFFFFFFFFL) break;
+        }
+        CloseHandle(h);
+        return sb.ToString();
+    }
+}
+`
+
+function ps1(pid) {
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    "Add-Type -Path (Join-Path $PSScriptRoot 'Scan.cs')",
+    `$text = [TodeskMemScan]::Scan(${pid}, '${ACCESS_KEY}')`,
+    `if ([string]::IsNullOrEmpty($text)) { $text = [TodeskMemScan]::Scan(${pid}, '${REFRESH_KEY}') }`,
+    `if ([string]::IsNullOrEmpty($text)) { $text = [TodeskMemScan]::Scan(${pid}, '"token"') }`,
+    "$b = [System.Text.Encoding]::UTF8.GetBytes($text)",
+    "[Console]::Out.Write([Convert]::ToBase64String($b))",
+    "",
+  ].join("\r\n")
+}
+
+import { mkdtempSync, writeFileSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+
+/** 扫客户端进程内存，返回 {token, refreshToken, source} */
+export async function scanClientMemory({ pids = findClientPids() } = {}) {
+  if (process.platform !== "win32") {
+    throw new TodeskError("内存扫描只支持 Windows；改用「从本机客户端导入」的磁盘读取或其它登录方式。", { status: 500 })
+  }
+  if (!pids.length) return { token: "", refreshToken: "", source: "" }
+
+  const dir = mkdtempSync(join(tmpdir(), "magpie-todeskai-scan-"))
+  try {
+    writeFileSync(join(dir, "Scan.cs"), SCANNER_CS, "utf8")
+    let lastError = ""
+    for (const pid of pids) {
+      writeFileSync(join(dir, "run.ps1"), ps1(pid), "utf8")
+      let base64 = ""
+      try {
+        base64 = execFileSync(
+          "powershell",
+          ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", join(dir, "run.ps1")],
+          { encoding: "utf8", windowsHide: true, timeout: 180_000, maxBuffer: 128 * 1024 * 1024 },
+        ).trim()
+      } catch (error) {
+        lastError = String(error?.stderr ?? "").trim() || String(error?.message ?? error)
+        continue
+      }
+      const text = base64 ? Buffer.from(base64, "base64").toString("utf8") : ""
+      const found = extractTokensFromText(text)
+      if (found.token || found.refreshToken) return { ...found, source: `pid:${pid}` }
+    }
+    throw new TodeskError(
+      `读到了 ToDesk AI 进程，但内存里没有登录态。请在客户端里登录一次再试，或改用其它登录方式。` +
+        (lastError ? `（最后一次错误：${lastError.slice(0, 200)}）` : ""),
+      { status: 502 },
+    )
+  } finally {
+    try {
+      rmSync(dir, { recursive: true, force: true })
+    } catch {
+      // 临时目录删不掉不影响主流程
+    }
+  }
+}
+
+/** 统一入口：磁盘优先，内存兜底 */
+export async function importFromClient() {
+  const fromDisk = readFromClientDisk()
+  if (fromDisk.token || fromDisk.refreshToken) return fromDisk
+
+  const fromMemory = await scanClientMemory()
+  if (fromMemory.token || fromMemory.refreshToken) return fromMemory
+
+  return { token: "", refreshToken: "", source: "", seenLogs: 0 }
+}
+
+export { statSync }

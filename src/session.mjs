@@ -1,0 +1,65 @@
+// 登录态解析与校验。
+//
+// 「登录了一定要读取到登录状态」：任何一条登录路拿到的令牌都要过一遍
+// /aiApi/user/get —— 通过才算成功（返回昵称/uid/到期时间）；token 已过期但带
+// refresh_token 的，先 /aiApi/user/refresh_token/update 换新再验。
+
+import { fetchUser, refreshAccessToken } from "./api.mjs"
+import { isExpired, normalizeCredential } from "./credential.mjs"
+import { TodeskError } from "./errors.mjs"
+
+/** 把粘贴回来的内容（JSON / 请求头 / 裸 token / query）解析成 {token, refreshToken} */
+export function parsePastedLogin(text) {
+  const normalized = normalizeCredential(text)
+  if (!normalized.ok) return null
+  return { token: normalized.credential.token, refreshToken: normalized.credential.refreshToken }
+}
+
+export async function resolveLoginState({ token, refreshToken, signal } = {}) {
+  const rawToken = String(token || "").replace(/^Bearer\s+/i, "").trim()
+  if (!rawToken) {
+    return { ok: false, error: "没有令牌：这条登录路没拿到任何 token" }
+  }
+
+  // 过期了但还有 refresh_token → 先换新
+  const normalized = normalizeCredential(rawToken)
+  if (!normalized.ok) return { ok: false, error: normalized.message }
+  const credential = { ...normalized.credential, refreshToken: String(refreshToken || normalized.credential.refreshToken) }
+
+  if (isExpired(credential) && credential.refreshToken) {
+    try {
+      const swapped = await refreshAccessToken({ accessToken: credential.token, refreshToken: credential.refreshToken, signal })
+      const newToken = swapped?.access_token || swapped?.token || swapped?.accessToken || ""
+      const newRefresh = swapped?.refresh_token || swapped?.refreshToken || credential.refreshToken
+      if (newToken) {
+        return await verifyToken({ token: newToken, refreshToken: newRefresh, signal, note: "（已用 refresh_token 换新）" })
+      }
+    } catch {
+      // 换不动就带着原 token 去验，让 /user/get 给出真正的错误
+    }
+  }
+
+  return verifyToken({ token: credential.token, refreshToken: credential.refreshToken, signal })
+}
+
+async function verifyToken({ token, refreshToken, signal, note = "" }) {
+  try {
+    const user = await fetchUser({ token, signal })
+    return { ok: true, token, refreshToken: refreshToken || "", user, note }
+  } catch (error) {
+    if (error instanceof TodeskError && (error.status === 401 || error.code === "SESSION_EXPIRED") && refreshToken) {
+      // 服务端说无效 → 再给 refresh 一次机会（很多场景 access 已死但 refresh 还活着）
+      try {
+        const swapped = await refreshAccessToken({ accessToken: token, refreshToken, signal })
+        const newToken = swapped?.access_token || swapped?.token || swapped?.accessToken || ""
+        if (newToken) {
+          const freshUser = await fetchUser({ token: newToken, signal })
+          return { ok: true, token: newToken, refreshToken: swapped?.refresh_token || swapped?.refreshToken || refreshToken, user: freshUser, note: "（已自动刷新并校验）" }
+        }
+      } catch {
+        // 落到下面的统一错误
+      }
+    }
+    return { ok: false, error: `登录态没有通过校验：${String(error?.message || error)}` }
+  }
+}

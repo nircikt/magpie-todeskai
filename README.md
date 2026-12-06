@@ -32,18 +32,28 @@ magpie plugin login todeskai        # 粘一条访问令牌
 | `doubao-2.0-lite` | 日常助理与高性价比 |
 | `step-3.5-flash` | 高速低成本底座 |
 
-## 取令牌
+## 登录方式（三条路，任选其一）
 
-三条路，任选一条（令牌是同一串，粘哪条都行）：
+**1. 从本机客户端导入（推荐，一键）**
 
-1. **客户端 localStorage**：装 ToDesk AI 客户端并登录 → 在客户端窗口按 `F12`（或 `Ctrl+Shift+I`）→ Console 里执行
-   ```js
-   Object.entries(localStorage).filter(([, v]) => typeof v === "string" && v.length > 30)
-   ```
-   找名字里带 token 的那条，复制值。
-2. **网络面板**：DevTools → Network → 过滤 `aiApi` → 点任意一条请求 → 复制 Request Headers 里的 `authorization` 整行（插件会自动剥掉 `Bearer`）。
-3. **JSON 片段**：客户端会把 `{token, refresh_token}` 一起存，整段粘进来也认。
+装了 ToDesk AI 客户端并登录过的人，点这条就直接读登录态，不用复制任何东西：
+- 先读 WebView2 的 localStorage（`%LOCALAPPDATA%\<ToDesk*>\EBWebView\...\Local Storage\leveldb`，键 `ToDesk-Token-AI` / `Refresh-Token-AI`，LevelDB 原生格式解析）；
+- 读不到就扫客户端进程内存（`ToDeskAI_Desktop.exe` / `ToDeskAI.exe` / `zagent.exe`，ReadProcessMemory 只读扫描，不需要管理员）；
+- 拿到令牌后**必须过 `/aiApi/user/get` 校验**才算登录成功；token 过期且带 refresh_token 的会自动换新再验。
 
+**2. 浏览器登录（控制台复制）**
+
+在客户端窗口按 `F12` → Console 粘贴这一行回车：
+```js
+JSON.stringify({token:localStorage.getItem('ToDesk-Token-AI'),refresh_token:localStorage.getItem('Refresh-Token-AI')})
+```
+复制输出的 JSON 粘回来（或粘一条 `authorization: Bearer …` 请求头也行）。
+
+**3. 粘贴访问令牌**
+
+裸 token、`Bearer …`、整行请求头、`{token, refresh_token}` JSON、query string 全认。
+
+> 每条路登录成功前都会先读一次登录态（`/aiApi/user/get`），把昵称 / uid / 来源写进账号卡片；失败就明确报「没有通过校验」，不会假装登录成功。
 > 令牌等同账号，别贴到公开地方。插件只把它用在你自己的请求头里，不落盘、不外发。
 
 ## 选项
@@ -78,23 +88,25 @@ magpie plugin login todeskai        # 粘一条访问令牌
 ## 目录
 
 ```
-index.mjs            装配：config / auth.methods / loader / usage / provider.models
+index.mjs            装配：config / auth.methods（3 条登录路）/ loader / usage / provider.models
 src/context.mjs      常量、内置模型表、官网功能与活动数据
 src/http.mjs         请求封装（裸 token、{code,data} 拆包）
 src/api.mjs          aiApi + uc 站接口
 src/chat.mjs         OpenClaw 网关客户端（握手 → 建会话 → 订阅 → chat.send → 增量）
+src/client.mjs       客户端导入：WebView2 LevelDB 直读 + 进程内存扫描兜底
+src/session.mjs      登录态校验（/user/get + 过期自动 refresh + 粘贴解析）
 src/models.mjs       目录映射与兜底
 src/usage.mjs        积分/额度窗口
 panel/overview.html  功能与活动面板
 docs/protocol.md     接口摸底与验证状态
 docs/site.md         官网功能/活动清单（面板的数据来源）
 tools/smoke.mjs      冒烟：按 magpie 的调用方式跑一遍；--live 会真连网关
-tests/               27 个单测（含假网关，全离线）
+tests/               39 个单测（含假网关、假 LevelDB 日志，全离线）
 ```
 
 ```bash
-node --test                 # 27 passed
-node tools/smoke.mjs        # 10/10
+node --test                 # 39 passed
+node tools/smoke.mjs        # 11/11
 ```
 
 ## 许可

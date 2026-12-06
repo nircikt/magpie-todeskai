@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.0 — 2026-12-06
+
+登录方式扩到三条，全部先读登录态再确认成功（参考 magpie-marvis 的登录设计）。
+
+- **从本机客户端导入**：WebView2 localStorage 直读（LevelDB 原生格式解析，键 `ToDesk-Token-AI` / `Refresh-Token-AI`），读不到就扫客户端进程内存（ToDeskAI_Desktop / ToDeskAI / zagent，ReadProcessMemory 只读、免管理员）
+- **浏览器登录（控制台复制）**：客户端 F12 → 一行 JS 输出 `{token, refresh_token}`，粘回即登录
+- **粘贴访问令牌**（保留并升级）：裸 token / Bearer / 请求头整行 / JSON / query 全认
+- 登录收口：任何登录路都必须过 `/aiApi/user/get` 才算成功；token 过期且带 refresh_token 自动换新再验；昵称 / uid / 来源写进账号卡片
+- 修复：`src/http.mjs` 拼接 URL 时 base 带路径前缀（`/aiApi`）会被开头斜杠吃掉的问题（此前 `/user/get` 会打到 `/user/get` 而不是 `/aiApi/user/get`）
+- 测试：27 → 39 个（新增假 LevelDB 日志解析、登录态校验/刷新/粘贴解析），`node --test` 全绿
+
 ## 0.1.0 — 2026-12-06
 
 首个版本。全部结论来自 2026-12-06 对 todeskai.com 的静态抓取与客户端/扩展二进制取证（`docs/protocol.md`）。

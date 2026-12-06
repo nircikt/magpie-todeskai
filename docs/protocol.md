@@ -85,7 +85,25 @@ event { type:"event", event, payload, seq? }
 
 本插件的调用顺序：`connect`（带 `auth.token`）→ `sessions.create` → `sessions.messages.subscribe` → `chat.send` → 读 `chat` 事件的 `deltaText` 直到 `state:"final"`。`chat` 与 `agent` 两路文本只取一路，避免重复。
 
-## 4. 已验证 / 未验证
+## 4. 客户端登录态位置（0.2.0 新增）
+
+登录态读取的实现依据（客户端二进制 + 网页端 bundle 取证）：
+
+| 事实 | 证据 |
+|---|---|
+| 网页端把登录态落进 localStorage，键名 `ToDesk-Token-AI`（access）/ `Refresh-Token-AI`（refresh） | `chunk-utils-62_mw-Up.js`：`const ot="ToDesk-Token-AI",it="Refresh-Token-AI"`，`st(t){localStorage.setItem(ot,t)}`、`at(t){localStorage.setItem(it,t)}` |
+| 壳注入的 `{token, refresh_token}` 就是这个 access token | 同文件 `setToken({token,refresh_token})` → `ae(t)`（写 `ot`）；壳只在登录/刷新后注入 |
+| WebView2 的 localStorage 是 Chromium 同款 LevelDB | Tauri + WebView2 的标配；位置形如 `%LOCALAPPDATA%\<ToDesk*>\EBWebView\...\Local Storage\leveldb\*.log` |
+| 客户端进程名 | `ToDeskAI_Desktop.exe`（Tauri 壳）、`ToDeskAI.exe`（RTC 核心）、`zagent.exe`（OpenClaw 运行时），均来自安装包解包 |
+
+插件实现（`src/client.mjs`）：
+1. 扫 `%LOCALAPPDATA%` / `%APPDATA%` 下名字带 `todesk` 的目录，找 `**/Local Storage/leveldb/*.log`；
+2. 按 LevelDB `.log` 记录格式解析（crc32c 掩码校验 + varint32 + WriteBatch），internal key 长度已含 8 字节 trailer；
+3. 键里同时含 `ai.todeskai.com` 与 `ToDesk-Token-AI` 的条目，value 按 UTF-16LE 解码（容忍 varint 前缀）；
+4. 拿不到再扫进程内存（ReadProcessMemory 只读，marvis 同款 C# 扫描器，needle = 两个键名 + `"token"`）；
+5. 一律过 `src/session.mjs` 的 `/aiApi/user/get` 校验，过期自动 refresh。
+
+## 5. 已验证 / 未验证
 
 | 项 | 状态 | 证据 |
 |---|---|---|

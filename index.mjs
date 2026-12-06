@@ -11,10 +11,12 @@
 
 import { AI_API, PROVIDER, PROVIDER_NAME, siteSnapshot } from "./src/context.mjs"
 import { fetchAvailableModels, fetchUser } from "./src/api.mjs"
+import { clientLoginAvailable, importFromClient } from "./src/client.mjs"
 import { accountLabel, isExpired, maskToken, normalizeCredential } from "./src/credential.mjs"
 import { runOpenClawChat, sessionKeyFor } from "./src/chat.mjs"
 import { CODES, errorResponse, jsonError, notImplemented, signInRequired } from "./src/errors.mjs"
 import { fallbackModels, fromAvailableModels, modelListOf } from "./src/models.mjs"
+import { parsePastedLogin, resolveLoginState } from "./src/session.mjs"
 import { readUsage } from "./src/usage.mjs"
 
 const PROVIDER_SDK = "@ai-sdk/openai-compatible"
@@ -77,6 +79,31 @@ function usageOfText(promptText, completionText) {
   return { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: promptTokens + completionTokens }
 }
 
+// 登录收口：任何一条登录路拿到的 {token, refreshToken} 都必须先过 /aiApi/user/get 校验
+// （过期自动 refresh），通过才返回 success，并把登录态（昵称 / uid / 来源）写进 metadata。
+async function completeLogin(found, note = "") {
+  const resolved = await resolveLoginState({ token: found.token, refreshToken: found.refreshToken })
+  if (!resolved.ok) {
+    return { type: "failed", error: resolved.error }
+  }
+  const label = accountLabel(resolved.user) || maskToken(resolved.token)
+  return {
+    type: "success",
+    key: resolved.token,
+    accountId: label,
+    ...(resolved.user?.uid != null ? { uid: String(resolved.user.uid) } : {}),
+    metadata: {
+      kind: "todesk-ai-token",
+      label,
+      state: "verified",
+      ...(resolved.refreshToken ? { refreshToken: resolved.refreshToken } : {}),
+      ...(resolved.note ? { note: resolved.note } : {}),
+      ...(found.source ? { source: found.source } : {}),
+      ...(note ? { loginVia: note } : {}),
+    },
+  }
+}
+
 export const TodeskPlugin = async (_context = {}, pluginOptions) => {
   const settings = optionsOf(pluginOptions)
 
@@ -114,25 +141,70 @@ export const TodeskPlugin = async (_context = {}, pluginOptions) => {
             const pasted = String(inputs?.token || "")
             const normalized = normalizeCredential(pasted)
             if (!normalized.ok) return { type: "failed", error: normalized.message }
+            return completeLogin(
+              { token: normalized.credential.token, refreshToken: normalized.credential.refreshToken },
+              "粘贴访问令牌",
+            )
+          },
+        },
+        {
+          type: "oauth",
+          label: "从本机 ToDesk AI 客户端导入",
+          async authorize() {
+            let available = false
             try {
-              const user = await fetchUser({ token: normalized.credential.token })
-              const label = accountLabel(user) || maskToken(normalized.credential.token)
-              return {
-                type: "success",
-                key: normalized.credential.token,
-                accountId: label,
-                metadata: {
-                  kind: "todesk-ai-token",
-                  label,
-                  ...(normalized.credential.refreshToken ? { refreshToken: normalized.credential.refreshToken } : {}),
-                  ...(normalized.credential.expiresAt ? { expires: normalized.credential.expiresAt } : {}),
-                },
-              }
-            } catch (verifyError) {
-              return {
-                type: "failed",
-                error: `这条令牌没通过 ToDesk AI 校验：${String(verifyError?.message || verifyError)}`,
-              }
+              available = await clientLoginAvailable()
+            } catch {
+              available = false
+            }
+            return {
+              url: "",
+              opened: true,
+              method: "auto",
+              instructions: available
+                ? "检测到本机有 ToDesk AI 客户端的登录痕迹，正在读登录态…（先读 WebView2 的 localStorage，读不到会扫客户端进程内存）"
+                : "本机没找到 ToDesk AI 客户端。请先安装并登录客户端，或改用「粘贴访问令牌」／「浏览器登录」。",
+              async callback() {
+                try {
+                  const found = await importFromClient()
+                  if (!found.token && !found.refreshToken) {
+                    throw new Error(
+                      "没读到登录态：请先打开 ToDesk AI 客户端并登录一次（客户端开着就行，不用做别的），再回来点登录。",
+                    )
+                  }
+                  return await completeLogin(found, "从本机客户端导入")
+                } catch (error) {
+                  return { type: "failed", error: String(error?.message || error) }
+                }
+              },
+            }
+          },
+        },
+        {
+          type: "oauth",
+          label: "浏览器登录（控制台复制登录态）",
+          async authorize() {
+            return {
+              url: "https://ai.todeskai.com/client-ai/chatbox",
+              method: "code",
+              instructions:
+                "1) 在 ToDesk AI 客户端窗口按 F12（或 Ctrl+Shift+I）打开开发者工具\n" +
+                "2) 切到 Console，粘贴这一行后回车：\n" +
+                "   JSON.stringify({token:localStorage.getItem('ToDesk-Token-AI'),refresh_token:localStorage.getItem('Refresh-Token-AI')})\n" +
+                "3) 复制输出的 JSON 整段（或一条 authorization: Bearer … 请求头也行），粘回下面的输入框",
+              async callback(_url, input) {
+                try {
+                  const found = parsePastedLogin(input)
+                  if (!found) {
+                    throw new Error(
+                      "认不出这段内容：需要 Console 输出的 {token, refresh_token} JSON、一条 authorization: Bearer … 请求头，或一段 query string。",
+                    )
+                  }
+                  return await completeLogin(found, "浏览器控制台")
+                } catch (error) {
+                  return { type: "failed", error: String(error?.message || error) }
+                }
+              },
             }
           },
         },
@@ -347,4 +419,9 @@ export const _internal = {
   sessionKeyFor,
   optionsOf,
   catalogFor,
+  completeLogin,
+  parsePastedLogin,
+  resolveLoginState,
+  importFromClient,
+  clientLoginAvailable,
 }
