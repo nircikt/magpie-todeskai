@@ -1,6 +1,6 @@
 {
   "name": "magpie-todeskai",
-  "version": "0.8.4",
+  "version": "0.8.5",
   "description": "magpie provider for ToDesk AI (todeskai.com): OpenClaw 网关反代对话、Skill 市场 / 定时任务 / 积分签到 / 拼团邀请等官网功能与活动镜像。",
   "type": "module",
   "main": "./index.mjs",
@@ -9,7 +9,6 @@
     "index.mjs",
     "src/",
     "server/",
-    "panel/",
     "docs/",
     "README.md",
     "CHANGELOG.md",
@@ -39,18 +38,7 @@
       "chatMode": "openclaw",
       "requestTimeoutMs": 180000,
       "idleTimeoutMs": 90000
-    },
-    "panels": [
-      {
-        "slot": "provider",
-        "file": "panel/overview.html",
-        "title": "ToDesk AI 功能与活动",
-        "titles": {
-          "zh": "功能与活动",
-          "en": "Features & promos"
-        }
-      }
-    ]
+    }
   },
   "optionsExample": {
     "_说明": "chatMode=openclaw：对话经 ToDesk AI 的 OpenClaw 网关（wss://ai.todeskai.com/api/openclaw）转发；requestTimeoutMs 单次对话总超时；idleTimeoutMs 上游静默超时。pointsPort 是「积分操作」UI 的本地服务端口（默认 3488，被占会自动换）。",
