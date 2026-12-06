@@ -8,6 +8,8 @@ magpie provider on todeskai
 magpie plugin login todeskai        # 粘一条访问令牌
 ```
 
+![面板](docs/panel.png)
+
 ## 它做了什么
 
 | 能力 | 实现 |
