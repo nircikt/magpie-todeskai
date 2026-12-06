@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.4 — 2026-12-06
+
+修「积分操作」页卡在「加载中…」的真正原因：
+
+- magpie 插件页面（P4，P6 菜单动作打开的整页）**禁止 inline script**（CSP），原来的 `<script>...</script>` 根本没执行，所以永远停在「加载中…」——无头浏览器能跑是因为它没这个 CSP
+- 把 action.html / overview.html 的内联脚本都抽到外部 `action.js` / `overview.js`，HTML 用 `<script src>` 引用
+- 无头实测 action.html 正常渲染出标题/命令/复制按钮
+
 ## 0.7.3 — 2026-12-06
 
 修面板卡在「读取中…」的真正根因：
