@@ -1,0 +1,116 @@
+// 冒烟检查：把插件按 magpie 的调用方式跑一遍，不依赖 magpie 进程。
+//
+//   node tools/smoke.mjs            # 离线部分（无令牌、静态目录、错误分支）
+//   node tools/smoke.mjs --live     # 额外打一次 wss://ai.todeskai.com/api/openclaw 看握手形状
+//
+// --live 需要一个真令牌：TODESK_TOKEN=… node tools/smoke.mjs --live
+
+import assert from "node:assert/strict"
+
+import { TodeskPlugin, _internal } from "../index.mjs"
+
+const results = []
+function check(name, fn) {
+  try {
+    fn()
+    results.push(["ok", name])
+  } catch (error) {
+    results.push(["FAIL", `${name} — ${error?.message || error}`])
+  }
+}
+
+async function checkAsync(name, fn) {
+  try {
+    await fn()
+    results.push(["ok", name])
+  } catch (error) {
+    results.push(["FAIL", `${name} — ${error?.message || error}`])
+  }
+}
+
+const plugin = await TodeskPlugin({}, {})
+const auth = plugin.auth
+const provider = plugin.provider
+
+check("入口导出插件函数", () => assert.equal(typeof TodeskPlugin, "function"))
+check("provider id 是 todeskai", () => assert.equal(provider.id, "todeskai"))
+check("有一个粘贴令牌的登录方法", () => {
+  const method = auth.methods.find((entry) => entry.type === "api")
+  assert.ok(method, "缺 api 登录方法")
+  assert.equal(method.prompts[0].key, "token")
+})
+
+await checkAsync("config 钩子写入 provider", async () => {
+  const config = { provider: {} }
+  await plugin.config(config)
+  assert.ok(config.provider.todeskai)
+  assert.equal(Object.keys(config.provider.todeskai.models).length, 7)
+})
+
+await checkAsync("没登录时模型列表用静态表", async () => {
+  const models = await provider.models(provider, { auth: undefined })
+  assert.equal(Object.keys(models).length, 7)
+})
+
+await checkAsync("假令牌时 /models 回落静态表", async () => {
+  const models = await provider.models(provider, { auth: { key: "abcdef0123456789abcdef" } })
+  assert.equal(Object.keys(models).length, 7)
+})
+
+await checkAsync("没登录时对话返回 401 且信息可读", async () => {
+  const loader = await auth.loader(async () => undefined)
+  const response = await loader.fetch("http://x/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "kimi-k2.5", messages: [{ role: "user", content: "hi" }] }),
+  })
+  assert.equal(response.status, 401)
+  const payload = await response.json()
+  assert.match(payload.error.message, /还没有登录/)
+})
+
+await checkAsync("未实现的路径给 501", async () => {
+  const loader = await auth.loader(async () => ({ key: "abcdef0123456789abcdef" }))
+  const response = await loader.fetch("http://x/v1/embeddings", { method: "POST", body: "{}" })
+  assert.equal(response.status, 501)
+})
+
+await checkAsync("chatMode=off 时对话 503", async () => {
+  const offPlugin = await TodeskPlugin({}, { chatMode: "off" })
+  const loader = await offPlugin.auth.loader(async () => ({ key: "abcdef0123456789abcdef" }))
+  const response = await loader.fetch("http://x/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "kimi-k2.5", messages: [{ role: "user", content: "hi" }] }),
+  })
+  assert.equal(response.status, 503)
+})
+
+check("/models 的 OpenAI 列表形状", () => {
+  const list = _internal.modelListOf(_internal.fallbackModels())
+  assert.equal(list.length, 7)
+  assert.equal(list[0].object, "model")
+})
+
+if (process.argv.includes("--live")) {
+  const token = process.env.TODESK_TOKEN || ""
+  await checkAsync("live：OpenClaw 网关握手（需要 TODESK_TOKEN）", async () => {
+    assert.ok(token, "没给 TODESK_TOKEN")
+    const started = Date.now()
+    try {
+      await _internal.runOpenClawChat({
+        token,
+        messages: [{ role: "user", content: "只回答两个字：收到" }],
+        model: "step-3.5-flash",
+        timeoutMs: 60000,
+        idleTimeoutMs: 45000,
+      })
+      results.push(["ok", `live：对话成功（${Date.now() - started}ms）`])
+    } catch (error) {
+      results.push(["FAIL", `live：${error?.message || error}`])
+    }
+  })
+}
+
+for (const [status, line] of results) console.log(`${status === "ok" ? "✓" : "✗"} ${line}`)
+const failures = results.filter(([status]) => status !== "ok")
+console.log(`\n${results.length - failures.length}/${results.length} 通过`)
+if (failures.length) process.exitCode = 1

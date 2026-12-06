@@ -67,9 +67,11 @@ magpie plugin login todeskai        # 粘一条访问令牌
 
 ## 边界（很重要）
 
-- 这是**网页端/客户端的反向代理**，不是官方 API。官方没提供 OpenAI 兼容接口，网关协议和字段都可能随版本变；变了会明确报错（`/docs/protocol.md` 里有每条结论的取证方式，改版时按图索骥）。
+- 这是**网页端/客户端的反向代理**，不是官方 API。官方没提供 OpenAI 兼容接口，网关协议和字段都可能随版本变；变了会明确报错（`docs/protocol.md` 里有每条结论的取证方式，改版时按图索骥）。
 - 会话是 agent 会话：一次请求会在 ToDesk 侧建一条会话，多轮历史被压成一段提示词塞进去。长对话会更费积分——这也是官网自己建议「别在一个会话里干完所有事」的原因。
-- `chat.send` 的真实参数形状没能在无账号环境下验证；插件按 OpenClaw 协议文档写了 4 种形状并自动回退，命中哪种都能跑通。
+- 网关的**连接与握手已用实测验过**：`wss://ai.todeskai.com/api/openclaw?token=…` 会先推 `connect.challenge`，按本插件形状发 `connect` 后网关回 `AUTH_INVALID`（假 token 时）——帧格式、鉴权字段都对。剩下没验的只有「有效令牌下 `chat.send` 的参数形状」，所以插件写了 4 种形状自动回退。
+- 想自己验到底：`TODESK_TOKEN=你的令牌 node tools/smoke.mjs --live`。
+
 
 ## 目录
 
@@ -83,11 +85,14 @@ src/models.mjs       目录映射与兜底
 src/usage.mjs        积分/额度窗口
 panel/overview.html  功能与活动面板
 docs/protocol.md     接口摸底与验证状态
+docs/site.md         官网功能/活动清单（面板的数据来源）
+tools/smoke.mjs      冒烟：按 magpie 的调用方式跑一遍；--live 会真连网关
 tests/               27 个单测（含假网关，全离线）
 ```
 
 ```bash
-node --test     # 27 passed
+node --test                 # 27 passed
+node tools/smoke.mjs        # 10/10
 ```
 
 ## 许可

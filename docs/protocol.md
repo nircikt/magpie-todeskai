@@ -92,8 +92,13 @@ event { type:"event", event, payload, seq? }
 | 站点结构、模型表、积分规则、套餐价格 | 已验证 | 官网 `HTML` + `/guide/*` 页面正文 |
 | `aiApi` 路由存在性 | 已验证 | 无 token GET 返回 `401`（`/v1/*` 是 `404`，说明 `/api` 前缀下有鉴权层） |
 | `uc.todeskai.com/api/*` 需要登录 | 已验证 | `/api/user/scores`、`/api/product/info`、`/api/groupbuy/products` 均 `401` |
-| 对话全链路（含真实模型输出） | 未验证 | 需要账号 token；插件按协议实现并带参数形状回退 |
+| 网关地址与 token 传递方式 | 已验证（实测） | `wss://ai.todeskai.com/api/openclaw?token=…` 能建立连接，1.5s 内推来 `{"type":"event","event":"connect.challenge","payload":{nonce,ts}}` |
+| 握手帧格式 | 已验证（实测） | 按本插件形状发 `connect` 后，网关回 `{"type":"res","id":"c1","ok":false,"error":{"code":"AUTH_INVALID","message":"认证令牌无效"}}` 并以 `1008` 关闭——说明 `req/res` 帧、`auth.token`、`client/role/scopes` 都被接受，只差有效令牌 |
+| 本插件的错误映射 | 已验证（实测） | 用假 token 跑 `runOpenClawChat`，1.9s 抛 `[AUTH_INVALID] 认证令牌无效` |
+| `chat.send` 的真实参数形状 | **未验证** | 需要有效令牌；已按协议写 4 种形状并自动回退 |
+| 真实模型输出与积分扣费 | **未验证** | 同上 |
 | `/aiApi/models/available` 的字段名 | 未验证 | 解析器对 `id/model/model_id/code/name` 多写法兼容 |
 | 积分数额字段名 | 未验证 | `balance/summary`、`me/quota` 均做多字段兼容，取不到就不显示 |
 
-想补齐最后几行：在客户端登录后抓一次 `wss://ai.todeskai.com/api/openclaw` 的帧，把 `chat.send` 的真实参数补进 `src/chat.mjs` 的 `variants` 首位即可。
+补齐最后三行：在客户端登录后抓一次 `chat.send` 的请求帧，把真实参数补进 `src/chat.mjs` 的 `variants` 首位；再带 `TODESK_TOKEN=… node tools/smoke.mjs --live` 跑一遍，就能把「未验证」翻成「已验证」。
+
