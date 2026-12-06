@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.0 — 2026-12-07
+
+「积分操作」从复制命令页改成**真正可点的 UI**（你发的「上下文洞察」那种卡片界面）。
+
+- 按 magpie-chat 的 hosted page 模式：`index.mjs` 加 `export default {id, server}`，启动本地服务（默认 3488，被占自动换空闲端口）
+- `panel/launcher.html` + `boot.js`：沙箱 launcher 读 port 后把 iframe 跳到 `http://127.0.0.1:<port>/`
+- `server/points.mjs`：提供真 UI（进度卡、自动任务按钮、只领每日积分按钮、刷新）和 `/api/status`、`/api/run`、`/api/signin`；点按钮直接跑自动化并把「本次 +N 积分」和明细回显在界面里
+- 安全：`/api/*` 随机 token 守卫（写进自身 HTML）、Host 必须 127.0.0.1/localhost、Origin 白名单
+- 实测：服务启动、页面 200、status 读到真实进度 1550/2600、token 守卫 403、坏 Origin 403
+- 测试 64 → 65 全绿
+
 ## 0.7.4 — 2026-12-06
 
 修「积分操作」页卡在「加载中…」的真正原因：

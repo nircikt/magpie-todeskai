@@ -20,6 +20,7 @@ import { fallbackModels, fromAvailableModels, modelListOf } from "./src/models.m
 import { accountLoginToAiApi, parsePastedLogin, resolveLoginState } from "./src/session.mjs"
 import { readUsage } from "./src/usage.mjs"
 import { autoRunAll } from "./src/automation.mjs"
+import { startServer } from "./server/points.mjs"
 
 const PROVIDER_SDK = "@ai-sdk/openai-compatible"
 
@@ -595,4 +596,14 @@ export const _internal = {
   exchangeAiApiToken,
   findBrowser,
   openLoginAndReadToken,
+  startServer,
+}
+
+// magpie hosted page：插件页面的 launcher 会跳到这个本地服务，
+// 服务提供真 UI 和 /api/*，点按钮直接跑自动化并把加分回显在界面里。
+export default {
+  id: "todeskai-points",
+  async server(_input, options) {
+    return startServer({ port: Number(options?.pointsPort) || 3488 })
+  },
 }
