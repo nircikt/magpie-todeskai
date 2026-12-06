@@ -20,6 +20,7 @@ import { fallbackModels, fromAvailableModels, modelListOf } from "./src/models.m
 import { accountLoginToAiApi, parsePastedLogin, resolveLoginState } from "./src/session.mjs"
 import { readUsage } from "./src/usage.mjs"
 import { autoRunAll } from "./src/automation.mjs"
+import { claimDaily, claimSignIn } from "./src/tasks.mjs"
 
 const PROVIDER_SDK = "@ai-sdk/openai-compatible"
 
@@ -111,6 +112,7 @@ async function completeLogin(found, note = "") {
 
 export const TodeskPlugin = async (context = {}, pluginOptions) => {
   const settings = optionsOf(pluginOptions)
+  const rawOptions = pluginOptions && typeof pluginOptions === "object" ? pluginOptions : {}
   const magpieBridge = context?.magpie
 
   return {
@@ -512,34 +514,70 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
       // ⚠ magpie 官方签到 hook：加上它，设置 → 用量 → 插件 tab 会自动出现
       //   「ToDesk AI · 每日自动签到」开关 + 「立即签到」按钮（就是内置签到那种 UI）。
       //   magpie 每个北京时间日自动调一次；返回 claimed/done/failed 等 outcome。
-      async checkin(getAuth) {
+      async checkin(getAuth, provider, extra = {}) {
         const credentialState = credentialOf(await getAuth())
         if (!credentialState.ok) {
           return { outcome: "failed", message: "令牌不可用，请重新登录" }
         }
         const token = credentialState.credential.token
+        // magpie 把插件选项放在第三个参数的 input 里（同 magpie-msmoli 的做法）
+        // magpie 把插件选项放进 extra.input；空对象时回退到创建插件时的 options。
+        // ⚠ 空对象是 truthy，不能直接用 ||，要判一下有没有 key。
+        const inputHasKeys = extra?.input && typeof extra.input === "object" && Object.keys(extra.input).length > 0
+        const optionInput = inputHasKeys ? extra.input : rawOptions
+        const optionOf = (key, fallback) => {
+          const raw = optionInput?.[key]
+          return raw === undefined || raw === null ? fallback : raw
+        }
+        const wantsSignin = optionOf("auto_daily_signin", true) !== false && Number(optionOf("auto_daily_signin", 1)) !== 0
+        const wantsTasks = optionOf("auto_tasks", false) === true || Number(optionOf("auto_tasks", 0)) > 0
+
+        const notes = []
+        let claimedCredit = 0
         try {
-          // 先签到（7 日签到）；今天已签会返回 400「今日已领取」
-          try {
-            const signin = await claimSignIn({ token })
-            const data = signin?.data || signin || {}
-            if (data?.success !== false && !/今日已领|already/i.test(String(data?.error || ""))) {
-              return {
-                outcome: "claimed",
-                credit: Number(data?.points || 100),
-                streak: Number(data?.day || 0) || undefined,
-                message: "每日签到成功",
+          if (wantsSignin) {
+            // 先签到（7 日签到）；今天已签会返回 400「今日已领取」
+            try {
+              const signin = await claimSignIn({ token })
+              const data = signin?.result || signin?.data || signin || {}
+              if (signin?.ok !== false && data?.success !== false && !/今日已领|already/i.test(String(data?.error || ""))) {
+                const points = Number(data?.points || 100)
+                claimedCredit += points
+                notes.push(`签到 +${points}`)
+              } else {
+                notes.push("今日已签到")
               }
+            } catch {
+              notes.push("今日已签到")
             }
-          } catch {
-            // 签到接口报「今日已领」就落到每日积分
+            // 再领每日积分（当日有效）
+            try {
+              const daily = await claimDaily({ token })
+              if (daily?.ok !== false) notes.push("每日积分已领")
+              else notes.push("每日积分已领过")
+            } catch {
+              notes.push("每日积分已领过")
+            }
           }
-          // 再领每日积分（当日有效）
-          try {
-            await claimDaily({ token })
-            return { outcome: "claimed", message: "每日积分已领（当日有效）" }
-          } catch (dailyError) {
-            return { outcome: "done", message: "今日已签到并领取积分" }
+
+          if (wantsTasks) {
+            // 自动任务：复用已验证的自动化（上传图片/PDF、对话累积、可领任务），
+            // 签到已由上面处理，这里跳过避免重复。
+            try {
+              const report = await autoRunAll({ token, skipSignIn: true })
+              const gained = Math.max(0, Number(report.after || 0) - Number(report.before || 0))
+              claimedCredit += gained
+              notes.push(`自动任务 +${gained}（${report.before}→${report.after}）`)
+            } catch (error) {
+              notes.push(`自动任务失败：${String(error?.message || error).slice(0, 80)}`)
+            }
+          }
+
+          if (!notes.length) return { outcome: "inactive", message: "两个自动选项都关闭" }
+          return {
+            outcome: claimedCredit > 0 ? "claimed" : "done",
+            credit: claimedCredit > 0 ? claimedCredit : undefined,
+            message: notes.join("；"),
           }
         } catch (error) {
           return { outcome: "failed", message: String(error?.message || error) }

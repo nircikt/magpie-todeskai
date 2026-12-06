@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.3 — 2026-12-07
+
+让插件选项真正生效（0.8.2 只是显示了开关，点了没动作）：
+
+- `auth.checkin` 从第三个参数 `extra.input` 读选项（magpie 实际传值的位置，同 magpie-msmoli）
+- `auto_daily_signin`（默认开）：签到 + 每日积分
+- `auto_tasks`（默认关）：签到后跑一遍自动化（上传图片/PDF、对话累积、可领任务），加分写进签到结果
+- 修 import 丢失：`claimDaily`/`claimSignIn` 从 `src/tasks.mjs` 导入（返回 `{ok,result}` 形状）
+- 测试 66 → 67 全绿
+
 ## 0.8.2 — 2026-12-07
 
 按你给的 magpie-msmoli 样式，把功能做成**插件选项开关**（设置 → 插件选项里直接显示，像「自动喜欢」那样）：
