@@ -42,7 +42,7 @@ test("usage 在 magpie 支持 cardActions 时返回按钮", async () => {
   }
 })
 
-test("usage 在旧 magpie（无 cardActions）时不返回按钮", async () => {
+test("usage 无条件返回按钮（老版 magpie 会忽略未知字段）", async () => {
   const plugin = await TodeskPlugin({}, {})
   mockFetch({
     "/aiApi/user/get": { data: { nickname: "T" } },
@@ -50,7 +50,7 @@ test("usage 在旧 magpie（无 cardActions）时不返回按钮", async () => {
   })
   try {
     const usage = await plugin.auth.usage(async () => ({ key: TOKEN }))
-    assert.equal(usage.actions, undefined)
+    assert.equal(usage.actions[0].id, "auto-tasks")
   } finally {
     delete globalThis.fetch
   }

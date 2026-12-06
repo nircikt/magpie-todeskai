@@ -474,16 +474,16 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
         try {
           const user = await fetchUser({ token: credentialState.credential.token })
           const result = await readUsage({ token: credentialState.credential.token, user })
-          // magpie 会把这些按钮显示在用量卡上（Usage 页 / 托盘 / TUI / magpie quota action）
-          result.actions = magpieBridge?.cardActions
-            ? [
-                {
-                  id: "auto-tasks",
-                  label: "自动任务领积分",
-                  confirm: "会上传图片/PDF、跑满剩余对话并领取可领任务，约 1-2 分钟，期间会消耗少量积分。继续吗？",
-                },
-              ]
-            : undefined
+          // magpie 会把这些按钮显示在用量卡上（Usage 页 / 托盘 / TUI / magpie quota action）。
+          // ⚠ 不要靠 magpie.cardActions 判断：老版本的值可能不是 boolean，会让按钮永远不出现。
+          //   不支持的 magpie 会直接忽略这个字段，无条件返回是安全的。
+          result.actions = [
+            {
+              id: "auto-tasks",
+              label: "自动任务领积分",
+              confirm: "会上传图片/PDF、跑满剩余对话并领取可领任务，约 1-2 分钟，期间会消耗少量积分。继续吗？",
+            },
+          ]
           return result
         } catch (errorObject) {
           return { error: String(errorObject?.message || errorObject), signIn: "expired" }
@@ -535,7 +535,12 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
           return { message: "令牌不可用，请重新登录 ToDesk AI" }
         }
         try {
-          const report = await autoRunAll({ token: credentialState.credential.token, signal })
+          // 签到交给 magpie 的「每日自动签到」开关负责，这里只做任务，避免两处重复领签到
+          const report = await autoRunAll({
+            token: credentialState.credential.token,
+            signal,
+            skipSignIn: true,
+          })
           const gained = Number(report.after || 0) - Number(report.before || 0)
           const remainingText = report.remainingTasks?.length
             ? `；还剩 ${report.remainingTasks.length} 项需真人/设备`

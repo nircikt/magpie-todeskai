@@ -76,14 +76,27 @@ export async function ensureConversations({ token, target = 30, maxNew = 40, sig
 }
 
 /** 一键：签到 + 每日积分 + 所有可自动化的任务 */
-export async function autoRunAll({ token, signal, skipConversationGrind = false, onProgress } = {}) {
+export async function autoRunAll({
+  token,
+  signal,
+  skipConversationGrind = false,
+  skipSignIn = false,
+  onProgress,
+} = {}) {
   const report = { daily: null, signIn: null, uploads: null, conversation: null, claims: null, before: 0, after: 0 }
 
   const before = await listTasks({ token, signal })
   report.before = before.earned
 
-  report.daily = await claimDaily({ token, signal })
-  report.signIn = await claimSignIn({ token, signal })
+  // 签到由 magpie 的 auth.checkin（设置里的每日自动签到开关）负责；
+  // 这里默认跳过，只有 CLI 手动跑时才顺带领，避免两个入口重复。
+  if (!skipSignIn) {
+    report.daily = await claimDaily({ token, signal })
+    report.signIn = await claimSignIn({ token, signal })
+  } else {
+    report.daily = { skipped: true }
+    report.signIn = { skipped: true }
+  }
 
   // 1) 上传图片（任务：upload_image）
   report.uploads = []
