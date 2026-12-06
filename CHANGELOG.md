@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.1 — 2026-12-07
+
+拆包修复 hosted page 导致的 provider 消失问题：
+
+- magpie 的 `servers(mod)` 逻辑：只要 `export default` 是 `{id,server}`，就只调用 `default.server`，忽略其它命名导出——所以 0.8.0 加 default export 后 provider 整个没了，服务也没起来（页面报「127.0.0.1 拒绝连接」）
+- 本包恢复为**纯 provider**（去掉 default export / page / actions），provider 恢复正常
+- 积分操作 UI 拆到独立包 `magpie-todeskai-points`，两个都要装
+
 ## 0.8.0 — 2026-12-07
 
 「积分操作」从复制命令页改成**真正可点的 UI**（你发的「上下文洞察」那种卡片界面）。

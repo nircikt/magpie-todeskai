@@ -1,6 +1,6 @@
 {
   "name": "magpie-todeskai",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "magpie provider for ToDesk AI (todeskai.com): OpenClaw 网关反代对话、Skill 市场 / 定时任务 / 积分签到 / 拼团邀请等官网功能与活动镜像。",
   "type": "module",
   "main": "./index.mjs",
@@ -49,22 +49,6 @@
           "zh": "功能与活动",
           "en": "Features & promos"
         }
-      }
-    ],
-    "page": {
-      "file": "panel/launcher.html",
-      "title": "ToDesk AI 积分操作",
-      "titles": {
-        "zh": "积分操作",
-        "en": "Points actions"
-      }
-    },
-    "actions": [
-      {
-        "id": "auto-tasks-menu",
-        "menu": "provider",
-        "title": "自动任务领积分",
-        "titles": { "zh": "自动任务领积分", "en": "Auto claim points" }
       }
     ]
   },
