@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.4.0 — 2026-12-06
+
+修好「客户端登录读不到」并加一键领新手任务积分。
+
+### 客户端导入（实测修好）
+- 找到真正根因：ToDesk AI 客户端 v3.2.3 的登录态在 `%LOCALAPPDATA%\com.todesk.ai\EBWebView\Default\Local Storage\leveldb\000003.log`，键 `ToDesk-Token-AI` / `Refresh-Token-AI`；但 Chromium 的 WriteBatch key 里 JWT 紧跟在 keyname+3字节头后面，原解析器把 JWT 前 50 字节吞进 key、value 只剩半截 → 服务端回「认证令牌无效」
+- 改为**二进制直扫 JWT**（`extractJwtNearKey`），绕过 WriteBatch/CRC 所有格式细节；同时处理客户端运行时文件独占（共享读）
+- 实测读出完整 JWT（payload: `userid=1500134916`），裸 token 经 `/aiApi/user/get` 校验通过（余额 2031）
+
+### 一键领积分
+- 实测发现 `POST /aiApi/user/tasks/{task_id}/complete` 直接发积分（read_guide +200、set_workspace +100 已验证到账，2031→2331）
+- 新增 `src/tasks.mjs`：列出任务分组/进度、领单个、一键领全部（跳过 transient 内部事件任务）；需要真实行为的任务（上传/绑定/定时任务）服务端返回 `completed:false, points_granted:0`，诚实报告
+- 新增 `tools/claim-tasks.mjs`：`--list` 列出、`--daily` 每日积分+签到、默认一键领全部
+- 面板加「新手任务 · 一键领积分」区域
+
+### 测试
+- 新增 9 个测试（JWT 二进制提取、真实 leveldb、任务列表/领取/汇总），共 58 个全绿
+
 ## 0.3.2 — 2026-12-06
 
 再修「登录了没读取到」：0.3.1 的两个致命问题。

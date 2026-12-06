@@ -132,6 +132,36 @@ void (async () => {
   }
 
   const blocks = []
+  const taskBox = el("div", "tk")
+  taskBox.append(el("h3", null, "新手任务 · 一键领积分"))
+  const taskList = el("div", "d")
+  taskList.style.fontSize = ".82em"
+  taskList.style.lineHeight = "1.6"
+  taskList.textContent = "读取中…"
+  const claimBtn = el("button", "btn", "一键领取全部未完成")
+  claimBtn.disabled = true
+  const taskMsg = el("div", "muted")
+  taskMsg.style.fontSize = ".8em"
+  taskBox.append(taskList, claimBtn, taskMsg)
+
+  claimBtn.addEventListener("click", async () => {
+    claimBtn.disabled = true
+    taskMsg.textContent = "领取中…"
+    try {
+      const result = await magpie.providerAction?.("todeskai", "claimTasks") || null
+      if (result) {
+        taskMsg.textContent = `已领 ${result.claimed} 项，共 +${result.granted} 积分（之前 ${result.earnedBefore}/${result.total}）`
+      } else {
+        taskMsg.textContent = "面板未连上 magpie providerAction，请在 CLI 里跑 tools/claim-tasks.mjs"
+      }
+    } catch (error) {
+      taskMsg.textContent = "领取失败：" + (error?.message || error)
+    } finally {
+      claimBtn.disabled = false
+    }
+  })
+
+  blocks.push(taskBox)
   blocks.push(section("内置模型（官网 /guide/models）", [table(["ID", "名称", "适合"], MODELS)]))
   blocks.push(section("功能", [cards(FEATURES)]))
   blocks.push(section("活动", [table(["活动", "规则", "对应接口"], ACTIVITIES)]))

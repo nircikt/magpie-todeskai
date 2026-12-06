@@ -10,6 +10,19 @@ magpie plugin login todeskai        # 粘一条访问令牌
 
 ![面板](docs/panel.png)
 
+## 一键领新手任务积分
+
+ToDesk AI 客户端里有「新手任务，领奖励」（共 2600 积分）。插件实测发现 `POST /aiApi/user/tasks/{task_id}/complete` 会直接发积分，做了个工具：
+
+```bash
+cd "D:\DSH NEXT\Harness\workspace\default-workspace\magpie-todeskai"
+node tools/claim-tasks.mjs --list     # 列出任务与进度
+node tools/claim-tasks.mjs            # 领每日积分 + 所有可领任务
+node tools/claim-tasks.mjs --daily    # 只领每日积分 + 签到
+```
+
+工具会自动从已登录的客户端读令牌（和「从本机客户端导入」同一条路）。`read_guide`/`set_workspace` 这类纯上报任务能直接领到积分；需要真实行为的（上传图片/PDF、绑定微信、定时任务、跨设备）服务端返回 `points_granted:0`，工具会如实显示「已领过/0」，不会虚报。
+
 ## 它做了什么
 
 | 能力 | 实现 |
@@ -106,6 +119,7 @@ src/chat.mjs         OpenClaw 网关客户端（握手 → 建会话 → 订阅 
 src/client.mjs       客户端导入：WebView2 LevelDB 直读 + 进程内存扫描兜底
 src/session.mjs      登录态校验（/user/get + 过期自动 refresh + 账号令牌交换 + 粘贴解析）
 src/browser.mjs      隔离浏览器 + CDP：微信扫码/二维码登录
+src/tasks.mjs        新手任务：列出 / 领单个 / 一键领全部 / 每日积分 + 签到
 src/models.mjs       目录映射与兜底
 src/usage.mjs        积分/额度窗口
 panel/overview.html  功能与活动面板
@@ -113,11 +127,12 @@ docs/protocol.md     接口摸底与验证状态
 docs/site.md         官网功能/活动清单（面板的数据来源）
 tools/smoke.mjs      冒烟：按 magpie 的调用方式跑一遍；--live 会真连网关
 tools/browser-probe.mjs  浏览器登录链路体检（无头 Chrome 实测 端口→page target→localStorage）
-tests/               49 个单测（含假网关、假 LevelDB 日志，全离线）
+tools/claim-tasks.mjs    一键领新手任务积分
+tests/               58 个单测（含假网关、假 LevelDB 日志、真实 JWT 提取，全离线）
 ```
 
 ```bash
-node --test                  # 49 passed
+node --test                  # 58 passed
 node tools/smoke.mjs         # 11/11
 node tools/browser-probe.mjs # 浏览器登录链路自检
 ```

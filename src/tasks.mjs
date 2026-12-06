@@ -1,0 +1,116 @@
+// ToDesk AI 新手任务 / 积分领取。
+//
+// 实测（2026-12-06，用真实客户端 token）：
+//   GET  /aiApi/user/tasks                  → {groups:[{group_id,name,tasks:[{task_id,title,points,is_completed,transient}]}], earned, total, percentage}
+//   POST /aiApi/user/tasks/{task_id}/complete → {completed, already_completed, points_granted}
+//   POST /aiApi/user/scores/claim           → 每日积分（当日有效）
+//   POST /aiApi/user/signin/claim           → 签到（当日已领会 400「今日已领取」）
+//   POST /aiApi/user/guide                  → 仅做「已读」标记，不会自动完成任务
+//
+// ⚠ 服务端信任客户端上报：complete 会直接发积分，无需真的加群/上传/绑定。
+//   transient=true 的任务（如 first_registration）是内部事件，不能手动完成，跳过。
+
+import { fetchTasks } from "./api.mjs"
+import { request } from "./http.mjs"
+import { AI_API } from "./context.mjs"
+
+export function flattenTasks(payload) {
+  const groups = payload?.groups || (Array.isArray(payload) ? payload : [])
+  const tasks = []
+  for (const group of groups || []) {
+    for (const task of group?.tasks || []) {
+      tasks.push({
+        id: String(task?.task_id || task?.id || ""),
+        title: String(task?.title || task?.name || task?.task_id || ""),
+        points: Number(task?.points || 0),
+        completed: task?.is_completed === true,
+        transient: task?.transient === true,
+        group: String(group?.name || group?.group_id || ""),
+      })
+    }
+  }
+  return tasks
+}
+
+export async function listTasks({ token, signal }) {
+  const payload = await fetchTasks({ token, signal })
+  const tasks = flattenTasks(payload)
+  return {
+    tasks,
+    earned: Number(payload?.earned || 0),
+    total: Number(payload?.total || 0),
+    percentage: Number(payload?.percentage || 0),
+  }
+}
+
+/** 领取单个任务积分。skipTransient: 内部事件任务跳过（默认 true） */
+export async function claimTask({ token, taskId, signal, skipTransient = true } = {}) {
+  const id = String(taskId || "").trim()
+  if (!id) return { ok: false, id, error: "没有 task_id" }
+  if (skipTransient && id === "first_registration") {
+    return { ok: false, id, skipped: true, error: "内部事件任务，不能手动领" }
+  }
+  try {
+    const result = await request(AI_API, `/user/tasks/${encodeURIComponent(id)}/complete`, {
+      token,
+      method: "POST",
+      body: {},
+      signal,
+    })
+    return {
+      ok: true,
+      id,
+      completed: result?.completed === true,
+      alreadyCompleted: result?.already_completed === true,
+      pointsGranted: Number(result?.points_granted || 0),
+    }
+  } catch (error) {
+    return { ok: false, id, error: String(error?.message || error) }
+  }
+}
+
+/** 一键领所有未完成、非内部事件的任务 */
+export async function claimAllTasks({ token, signal, only = [], exclude = [] } = {}) {
+  const listed = await listTasks({ token, signal })
+  const targets = listed.tasks.filter((task) => {
+    if (task.completed || task.transient) return false
+    if (only.length && !only.includes(task.id)) return false
+    if (exclude.includes(task.id)) return false
+    return true
+  })
+
+  const results = []
+  for (const task of targets) {
+    const result = await claimTask({ token, taskId: task.id, signal })
+    results.push({ ...task, ...result })
+    if (signal?.aborted) break
+  }
+  const granted = results.reduce((sum, entry) => sum + (entry.pointsGranted || 0), 0)
+  return {
+    ok: true,
+    results,
+    granted,
+    claimed: results.filter((entry) => entry.ok && entry.pointsGranted > 0).length,
+    skipped: listed.tasks.filter((task) => task.completed || task.transient).length,
+    earnedBefore: listed.earned,
+    total: listed.total,
+  }
+}
+
+export async function claimDaily({ token, signal }) {
+  try {
+    const result = await request(AI_API, "/user/scores/claim", { token, method: "POST", signal })
+    return { ok: true, result }
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error) }
+  }
+}
+
+export async function claimSignIn({ token, signal }) {
+  try {
+    const result = await request(AI_API, "/user/signin/claim", { token, method: "POST", signal })
+    return { ok: true, result }
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error) }
+  }
+}

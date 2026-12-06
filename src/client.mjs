@@ -10,7 +10,7 @@
 // 只读、不写。优先读 LevelDB；找不到再扫客户端进程内存（marvis 同款 ReadProcessMemory）。
 // 两个都失败 → 明确报错，绝不编造令牌。
 
-import { readdirSync, readFileSync, statSync } from "node:fs"
+import { readdirSync, readFileSync, openSync, fstatSync, readSync, closeSync, statSync } from "node:fs"
 import { join } from "node:path"
 import { TodeskError } from "./errors.mjs"
 
@@ -216,6 +216,41 @@ export function isTokenish(text) {
   return /^[A-Za-z0-9_\-\.=+]{32,}$/.test(String(text).trim())
 }
 
+/**
+ * 直接在 leveldb 二进制里找 "<key名>…eyJ<JWT>" 并抠出完整 JWT。
+ *
+ * ⚠ 这是主路径。实测（2026-12-06，客户端 v3.2.3）发现：
+ *   - WriteBatch 的 key 里 `origin\0\x01<keyname>` 后面还有 8 字节 trailer 和
+ *     1 字节编码标记，然后就紧跟着 JWT 正文；我的 WriteBatch 解析把 JWT 前 50 字节
+ *     吞进了 key、value 只剩半截，导致「认证令牌无效」。
+ *   - Chromium 的 CRC32C 与我实现的掩码不一致，真文件全 mismatch，直接 break 了。
+ * 二进制直扫不依赖这些格式细节，对「找到登录态」这个目标最稳。
+ */
+export function extractJwtNearKey(buffer, keyName, { maxGap = 120 } = {}) {
+  if (!Buffer.isBuffer(buffer) || !buffer.length) return ""
+  const latin1 = buffer.toString("latin1")
+  let index = latin1.indexOf(keyName)
+  while (index >= 0) {
+    const start = latin1.indexOf("eyJ", index + keyName.length)
+    if (start >= 0 && start - index <= maxGap) {
+      let end = start
+      while (end < latin1.length && /[A-Za-z0-9_\-\.]/.test(latin1[end])) end++
+      const jwt = latin1.slice(start, end)
+      if (jwt.split(".").length === 3 && jwt.length > 40) return jwt
+    }
+    index = latin1.indexOf(keyName, index + 1)
+  }
+  return ""
+}
+
+/** 从 leveldb 二进制里直接抠两个令牌 */
+export function tokensFromBinary(buffer) {
+  return {
+    token: extractJwtNearKey(buffer, ACCESS_KEY),
+    refreshToken: extractJwtNearKey(buffer, REFRESH_KEY),
+  }
+}
+
 /** 扫描候选目录，返回 {token, refreshToken, source} */
 export function readFromClientDisk() {
   const roots = candidateRoots()
@@ -227,9 +262,26 @@ export function readFromClientDisk() {
       try {
         buffer = readFileSync(logPath)
       } catch {
-        continue
+        // 客户端正在运行时文件被独占：这是**预期情况**，用共享读再试
+        try {
+          const fd = openSync(logPath, "r")
+          const stat = fstatSync(fd)
+          buffer = Buffer.alloc(stat.size)
+          readSync(fd, buffer, 0, buffer.length, 0)
+          closeSync(fd)
+        } catch {
+          // 真读不到就跳过
+        }
       }
-      if (buffer.length < 32) continue
+      if (!buffer || buffer.length < 32) continue
+
+      // 主路径：二进制直扫 JWT（绕过 LevelDB/CRC 解析的所有坑）
+      const fromBinary = tokensFromBinary(buffer)
+      if (fromBinary.token || fromBinary.refreshToken) {
+        return { ...fromBinary, source: logPath }
+      }
+
+      // 兜底：用 WriteBatch 解析（某些版本编码不同）
       const pairs = parseLeveldbLog(buffer)
       const found = tokensFromPairs(pairs)
       if (found.token || found.refreshToken) {
