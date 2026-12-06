@@ -34,6 +34,7 @@ function optionsOf(options) {
     chatMode: raw.chatMode === "off" ? "off" : "openclaw",
     requestTimeoutMs: numeric(raw.requestTimeoutMs, 180000),
     idleTimeoutMs: numeric(raw.idleTimeoutMs, 90000),
+    maxHistory: numeric(raw.maxHistory, 6),
   }
 }
 
@@ -380,6 +381,11 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
               else outerSignal.addEventListener("abort", () => abortController.abort(), { once: true })
             }
 
+            // 会话复用：OpenAI 兼容请求里的 user / conversation_id 作为稳定会话键，
+            // 同一会话复用 ToDesk 网关的 sessionKey，减少重复建会话和历史重复扣费。
+            const sessionHint = String(
+              body.user || body.conversation_id || body.conversationId || body.session_id || "",
+            ).trim()
             const runTurn = (hooks) =>
               runOpenClawChat({
                 token,
@@ -388,6 +394,8 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
                 signal: abortController.signal,
                 timeoutMs: settings.requestTimeoutMs,
                 idleTimeoutMs: settings.idleTimeoutMs,
+                sessionId: sessionHint,
+                maxHistory: settings.maxHistory,
                 ...hooks,
               })
 

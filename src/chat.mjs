@@ -54,23 +54,33 @@ export function textOf(message) {
   return ""
 }
 
-export function composePrompt({ system, turns }) {
+export function composePrompt({ system, turns, maxHistory = 6 }) {
   const parts = []
   if (system) parts.push(system)
   if (turns.length <= 1) {
     if (turns.length) parts.push(turns[0].text)
     return parts.join("\n\n")
   }
-  const history = turns
-    .slice(0, -1)
-    .map((turn) => `${turn.role === "assistant" ? "助手" : "用户"}：${turn.text}`)
-    .join("\n")
-  parts.push(`以下是此前的对话记录，请据此继续：\n${history}`)
+  // ⚠ 只带最近 maxHistory 轮：ToDesk 按输入+输出扣积分，完整历史会让长会话越来越贵。
+  //   网关侧会话本身保留上下文，这里再塞全部历史是重复扣费。
+  const recent = turns.slice(-(maxHistory + 1), -1)
+  if (recent.length) {
+    const history = recent
+      .map((turn) => `${turn.role === "assistant" ? "助手" : "用户"}：${turn.text}`)
+      .join("\n")
+    parts.push(`以下是最近的对话记录：\n${history}`)
+  }
   parts.push(`用户：${turns[turns.length - 1].text}`)
   return parts.join("\n\n")
 }
 
-export function sessionKeyFor(model = "") {
+export function sessionKeyFor(model = "", sessionId = "") {
+  // sessionId 稳定时复用同一 gateway 会话（保留上下文、少塞历史），
+  // 没有 sessionId 才每次新建。
+  if (sessionId) {
+    const clean = String(sessionId).replace(/[^\w.-]+/g, "-").slice(0, 60)
+    return `magpie-todeskai:${clean}`
+  }
   const suffix = String(model || "default").replace(/[^\w.]+/g, "-").slice(0, 40)
   return `magpie-todeskai:${suffix}:${Date.now().toString(36)}:${Math.random().toString(36).slice(2, 8)}`
 }
@@ -94,12 +104,14 @@ export async function runOpenClawChat({
   onReasoning,
   wsUrl = "wss://ai.todeskai.com/api/openclaw",
   openSocket,
+  sessionId = "",
+  maxHistory = 6,
 }) {
   const { system, turns } = flattenMessages(messages)
   if (!turns.length) {
     throw new TodeskError("请求里没有可发送的用户消息", { status: 400, code: "invalid_request_error" })
   }
-  const prompt = composePrompt({ system, turns })
+  const prompt = composePrompt({ system, turns, maxHistory })
 
   const url = new URL(wsUrl)
   url.searchParams.set("token", token)
@@ -235,7 +247,7 @@ export async function runOpenClawChat({
     }
 
     const startTurn = async () => {
-      const created = await send("sessions.create", { key: sessionKeyFor(model) })
+      const created = await send("sessions.create", { key: sessionKeyFor(model, sessionId) })
       sessionKey = created?.sessionKey || created?.key || ""
 
       const ack = await send("chat.send", {
