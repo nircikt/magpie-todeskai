@@ -116,57 +116,8 @@ void (async () => {
   }
 
   const blocks = []
-  const pointsBox = el("div", "tk")
-  pointsBox.append(el("h3", null, "积分自动化 · 两个入口"))
-
-  // magpie 面板是沙箱 iframe（不能执行 node / 不能联网），所以做成「一键复制命令」，
-  // 粘贴到终端回车即可运行。这是沙箱内能给的最直接入口。
-  const PLUGIN_DIR = "D:\\DSH NEXT\\Harness\\workspace\\default-workspace\\magpie-todeskai"
-  const commandCard = (title, detail, command) => {
-    const card = el("div", "card")
-    card.append(el("div", "t", title), el("div", "d", detail))
-    const code = el("code", null, command)
-    const button = el("button", "copy-btn", "复制命令")
-    button.addEventListener("click", async () => {
-      try {
-        await navigator.clipboard.writeText(command)
-        button.textContent = "✓ 已复制，去终端粘贴"
-        setTimeout(() => (button.textContent = "复制命令"), 2500)
-      } catch {
-        button.textContent = "复制失败，请手动选中上面命令"
-        setTimeout(() => (button.textContent = "复制命令"), 2500)
-      }
-    })
-    card.append(code, button)
-    return card
-  }
-
-  const cmd1 = commandCard(
-    "① 自动签到（每日积分 + 签到）",
-    "领每日 200 积分（当日有效）+ 每日签到。",
-    `cd /d "${PLUGIN_DIR}" && node tools\\auto-points.mjs --signin`,
-  )
-  const cmd2 = commandCard(
-    "② 自动化任务（上传 + 对话 + 领任务）",
-    "上传图片/PDF、累计 30 次对话、领所有可直接领取的任务，约 1-2 分钟。",
-    `cd /d "${PLUGIN_DIR}" && node tools\\auto-points.mjs`,
-  )
-  const cmd3 = commandCard(
-    "查看任务进度",
-    "列出 2600 分新手任务的完成情况。",
-    `cd /d "${PLUGIN_DIR}" && node tools\\claim-tasks.mjs --list`,
-  )
-  const rowCmds = el("div", "row")
-  rowCmds.append(cmd1, cmd2, cmd3)
-  pointsBox.append(rowCmds)
-
-  const note = el("div", "snap")
-  note.style.fontSize = ".8em"
-  note.textContent =
-    "实测可自动：上传图片/PDF（+200）、累计 30 次对话（+300）、read_guide/set_workspace 等直接领（+300）。" +
-    "无法自动：定时任务（external user 被网关禁止）、分享链接（需真从分享页打开）、多设备登录 / 绑定聊天工具 / 聊天工具发消息 / 跨设备文件（需第二台设备或真人扫码）。"
-  pointsBox.append(note)
-  blocks.push(pointsBox)
+  // 积分入口已移到「插件选项」里的两个开关（auto_daily_signin / auto_tasks），
+  // 这里不再放复制命令卡片——面板空间小，放多了会和设置项叠在一起。
   blocks.push(section("内置模型（官网 /guide/models）", [table(["ID", "名称", "适合"], MODELS)]))
   blocks.push(section("功能", [cards(FEATURES)]))
   blocks.push(section("活动", [table(["活动", "规则", "对应接口"], ACTIVITIES)]))
