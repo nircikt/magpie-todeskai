@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.2 — 2026-12-06
+
+- 修面板卡在「读取中…」：provider 面板里 `magpie.ready` 可能永不 resolve，改为 800ms 超时兜底，静态内容照常渲染
+- 修面板字间距太挤：加大 gap / line-height / padding
+- 用量卡 `usage.actions` 按钮在当前 magpie 版本没渲染出来 → 加 **P6 菜单动作**：右键供应商行出现「自动任务领积分」入口（`magpie.page` + `magpie.actions`），点开是可复制命令页
+
 ## 0.7.1 — 2026-12-06
 
 - 修「签到重复」：`auth.action` 的自动任务不再领签到（签到只由设置里的「每日自动签到」开关负责）；CLI 手动跑仍全领
