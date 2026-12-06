@@ -12,6 +12,37 @@ import { TodeskError } from "./errors.mjs"
 
 export const UC_LOGIN_PAGE = "https://uc.todeskai.com/login"
 
+/**
+ * 启动参数。⚠ 两条必须项（magpie 环境实测）：
+ *   1. `--proxy-server=direct://` + bypass=*：magpie 进程带全局 HTTP_PROXY，
+ *      Chrome 继承后拿代理去连登录页/调试端口，直接退出（退出码 0）。
+ *   2. `--remote-allow-origins=*`：新版 Chrome 的 CDP 跨域限制，不加连不上 page target。
+ * 参考 magpie-mCloud 插件的 src/cdp-login.mjs（同环境已跑通）。
+ */
+export function launchArguments({ profile, url = UC_LOGIN_PAGE, proxyServer = "" } = {}) {
+  const args = [
+    `--user-data-dir=${profile}`,
+    "--remote-debugging-port=0",
+    "--remote-allow-origins=*",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-popup-blocking",
+    "--disable-blink-features=AutomationControlled",
+    "--lang=zh-CN",
+    "--new-window",
+  ]
+  if (proxyServer) {
+    args.push(`--proxy-server=${proxyServer}`)
+    args.push("--proxy-bypass-list=127.0.0.1;localhost")
+  } else {
+    args.push("--proxy-server=direct://")
+    args.push("--proxy-bypass-list=*")
+  }
+  args.push("--disable-features=Translate")
+  args.push(url)
+  return args
+}
+
 const CANDIDATE_EXES = [
   "chrome.exe",
   "msedge.exe",
@@ -195,17 +226,16 @@ export async function openLoginAndReadToken({
   }
 
   const profileDir = mkdtempSync(join(tmpdir(), "magpie-todeskai-browser-"))
-  const args = [
-    `--user-data-dir=${profileDir}`,
-    "--remote-debugging-port=0",
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--disable-popup-blocking",
-    "--disable-background-networking",
-    url,
-  ]
+  // ⚠ 必须强制直连：magpie 进程带全局 HTTP_PROXY/HTTPS_PROXY，Chrome 继承后会拿代理
+  //   去连 127.0.0.1 的调试端口/登录页，启动即退（实测退出码 0）。mCloud 插件同款做法。
+  const launchArgs = launchArguments({ profile: profileDir, url })
 
-  const child = spawn(browserPath, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] })
+  // 清掉继承来的代理变量（Chrome 也会读 env），双保险
+  const childEnv = { ...process.env }
+  for (const name of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) {
+    delete childEnv[name]
+  }
+  const child = spawn(browserPath, launchArgs, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: childEnv })
 
   const expression = `(() => {
     const out = { title: document.title || "", href: location.href, ready: document.readyState, keys: [] };
@@ -224,7 +254,7 @@ export async function openLoginAndReadToken({
     let browserWs = ""
     let cdp = null
     const stderrChunks = []
-    let lastSeen = { keys: [], title: "", href: "" }
+    let lastSeen = { keys: [], title: "", href: "", exitCode: "" }
 
     const cleanup = () => {
       settled = true
@@ -268,9 +298,20 @@ export async function openLoginAndReadToken({
     activePortTimer.unref?.()
     const stopActivePortWatch = () => clearInterval(activePortTimer)
     child.on("exit", stopActivePortWatch)
+    // ⚠ Chrome 在 Windows 上常有一个 launcher 父进程先退出（code 0），真正的浏览器
+    //   还在跑。不能一看到 exit 就判失败——否则用户明明登录了，轮询早被停掉了。
+    //   这里只记下来；真正的判据是「能不能读到 DevTools 端口 / localStorage」，超时才算失败。
+    let childExited = false
     child.on("exit", (code) => {
-      if (settled) return
-      if (!browserWs) fail(new TodeskError(`浏览器没起来（退出码 ${code ?? "?"}）。换 Chrome/Edge 再试，或改用其它登录方式。`, { status: 500 }))
+      childExited = true
+      if (!settled && !browserWs) {
+        // 再读一次文件（可能刚好在 exit 前后写完）
+        const fromFile = readDevToolsActivePort(profileDir)
+        if (fromFile) browserWs = fromFile
+      }
+      if (!settled) {
+        lastSeen.exitCode = code ?? "?"
+      }
     })
 
     const startedAt = Date.now()
@@ -278,10 +319,22 @@ export async function openLoginAndReadToken({
     const poll = async () => {
       if (settled) return
 
-      // 1) 等 DevTools 端口
+      // 1) 等 DevTools 端口（父进程已退出就再读一次文件，不因 exit 判失败）
       if (!browserWs) {
-        if (Date.now() - startedAt > 20000) {
-          return fail(new TodeskError("浏览器调试端口 20 秒内没就绪。换 Chrome/Edge 再试。", { status: 500 }))
+        const fromFile = readDevToolsActivePort(profileDir)
+        if (fromFile) browserWs = fromFile
+      }
+      if (!browserWs) {
+        // 父进程退出且 25 秒内都没有端口文件 → 真的没起来（代理/权限/浏览器本身）
+        if (Date.now() - startedAt > (childExited ? 25000 : 20000)) {
+          const hint = lastSeen.exitCode !== "" ? `（浏览器进程退出码 ${lastSeen.exitCode}）` : ""
+          return fail(
+            new TodeskError(
+              `浏览器调试端口没就绪${hint}。多半是全局代理干扰或浏览器被策略拦了。` +
+                `可在 magpie 插件选项里关掉代理，或直接用「手机号 + 密码」登录。`,
+              { status: 500 },
+            ),
+          )
         }
         return setTimeout(poll, 400)
       }

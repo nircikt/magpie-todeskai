@@ -113,11 +113,11 @@ docs/protocol.md     接口摸底与验证状态
 docs/site.md         官网功能/活动清单（面板的数据来源）
 tools/smoke.mjs      冒烟：按 magpie 的调用方式跑一遍；--live 会真连网关
 tools/browser-probe.mjs  浏览器登录链路体检（无头 Chrome 实测 端口→page target→localStorage）
-tests/               47 个单测（含假网关、假 LevelDB 日志，全离线）
+tests/               49 个单测（含假网关、假 LevelDB 日志，全离线）
 ```
 
 ```bash
-node --test                  # 47 passed
+node --test                  # 49 passed
 node tools/smoke.mjs         # 11/11
 node tools/browser-probe.mjs # 浏览器登录链路自检
 ```

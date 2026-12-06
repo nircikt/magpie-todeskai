@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.2 — 2026-12-06
+
+再修「登录了没读取到」：0.3.1 的两个致命问题。
+
+- **Chrome 继承 magpie 的全局代理**（截图里「代理：全局代理」）：启动即退（退出码 0），登录页根本没打开。加 `--proxy-server=direct://` + `--proxy-bypass-list=*`，并清掉子进程的 HTTP_PROXY/HTTPS_PROXY/ALL_PROXY 环境变量（对齐 magpie-mCloud 的成熟做法）
+- **`child.on("exit")` 误判**：Chrome 在 Windows 上常有 launcher 父进程先退（code 0）而浏览器还活着，原来一 exit 就 fail，把轮询停掉了——这正是「明明登录了却读不到」的直接原因。改为 exit 只记录，不判失败；只有真读不到端口/超时才报错
+- 补 `launchArguments()` 函数（0.3.1 残留在代码里引用了未定义的它，那次半截改动根本没进发布版本）
+- 加 `--remote-allow-origins=*`、`--new-window`，避免新版 Chrome 的 CDP 跨域限制
+- 新增 2 个测试（强制直连参数、显式代理不覆盖），共 49 个测试全绿
+- 用 `HTTP_PROXY/HTTPS_PROXY/ALL_PROXY=http://127.0.0.1:7897` 模拟 magpie 环境跑 `browser-probe.mjs`，全链路通过
+
 ## 0.3.1 — 2026-12-06
 
 修「微信扫码 / 浏览器登录 显示登录未完成」：浏览器登录链路有两个真 bug。

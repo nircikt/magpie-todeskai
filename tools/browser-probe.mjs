@@ -10,7 +10,16 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import { connectCdp, findBrowser, findPageTarget, httpEndpointOf, parseDevToolsUrl, readDevToolsActivePort, UC_LOGIN_PAGE } from "../src/browser.mjs"
+import {
+  connectCdp,
+  findBrowser,
+  findPageTarget,
+  httpEndpointOf,
+  launchArguments,
+  parseDevToolsUrl,
+  readDevToolsActivePort,
+  UC_LOGIN_PAGE,
+} from "../src/browser.mjs"
 
 const headed = process.argv.includes("--headed")
 const browserPath = findBrowser()
@@ -20,14 +29,8 @@ if (!browserPath) {
 }
 
 const profileDir = mkdtempSync(join(tmpdir(), "todeskai-probe-"))
-const args = [
-  `--user-data-dir=${profileDir}`,
-  "--remote-debugging-port=0",
-  "--no-first-run",
-  "--no-default-browser-check",
-  ...(headed ? [] : ["--headless=new"]),
-  UC_LOGIN_PAGE,
-]
+const args = launchArguments({ profile: profileDir, url: UC_LOGIN_PAGE })
+if (!headed) args.push("--headless=new")
 
 const child = spawn(browserPath, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] })
 const stderrChunks = []

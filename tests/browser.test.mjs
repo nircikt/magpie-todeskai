@@ -4,7 +4,14 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import { findBrowser, findPageTarget, httpEndpointOf, parseDevToolsUrl, readDevToolsActivePort } from "../src/browser.mjs"
+import {
+  findBrowser,
+  findPageTarget,
+  httpEndpointOf,
+  launchArguments,
+  parseDevToolsUrl,
+  readDevToolsActivePort,
+} from "../src/browser.mjs"
 
 test("从浏览器 stderr 抠 DevTools ws 地址", () => {
   const sample =
@@ -58,5 +65,22 @@ test("findPageTarget 挑 page target，并优先 uc.todeskai.com", async () => {
 
 test("findBrowser 返回字符串（有浏览器就是路径，没有就是空串）", () => {
   assert.equal(typeof findBrowser(), "string")
+})
+
+test("launchArguments 强制直连绕过全局代理（magpie 环境必需）", () => {
+  const args = launchArguments({ profile: "C:\\prof", url: "https://uc.todeskai.com/login" })
+  assert.ok(args.includes("--proxy-server=direct://"))
+  assert.ok(args.includes("--proxy-bypass-list=*"))
+  assert.ok(args.includes("--remote-allow-origins=*"))
+  assert.ok(args.includes("--new-window"))
+  assert.ok(args.includes("--user-data-dir=C:\\prof"))
+  assert.ok(args.includes("https://uc.todeskai.com/login"))
+})
+
+test("launchArguments 显式 proxy 时不覆盖", () => {
+  const args = launchArguments({ profile: "C:\\prof", proxyServer: "http://proxy:8080" })
+  assert.ok(args.includes("--proxy-server=http://proxy:8080"))
+  assert.ok(args.includes("--proxy-bypass-list=127.0.0.1;localhost"))
+  assert.ok(!args.includes("--proxy-server=direct://"))
 })
 
