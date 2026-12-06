@@ -75,8 +75,11 @@ export function composePrompt({ system, turns }) {
 }
 
 export function sessionKeyFor(model) {
-  const suffix = String(model || "default").replace(/[^\w.-]+/g, "-").slice(0, 40)
-  return `magpie-todeskai:${suffix}:${Date.now().toString(36)}`
+  const suffix = String(model || "default").replace(/[^\w.]+/g, "-").slice(0, 40)
+  // 同一毫秒内也要唯一：时间戳 + 随机尾巴
+  const stamp = Date.now().toString(36)
+  const noise = Math.random().toString(36).slice(2, 6).padEnd(4, "0")
+  return `magpie-todeskai:${suffix}:${stamp}${noise}`
 }
 
 export function createSocket() {
