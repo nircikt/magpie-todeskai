@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.0 — 2026-12-06
+
+修「模型都用不了」+ 微信扫码登录改走客户端 + 实测对话成功。
+
+- **对话协议错误**（截图：`invalid connect params: client/id must be equal to constant`）：逆向实测出 ToDesk AI 网关的真实协议是 **v3**（不是 v4），client 必须是 `webchat-ui`/`webchat`（或 `cli`/`cli`）；`chat.send` 必须带 `sessionKey` + `idempotencyKey`，external user 不能 `sessions.messages.subscribe`。按真实协议重写 `src/chat.mjs`。
+- **实测对话成功**：用真实客户端 token 跑完整链路，4.1 秒返回「收到」，正确扣 1 积分（balance.change 事件确认）。
+- **微信扫码登录改走客户端**：uc 网页令牌换不到 AI 令牌（服务端 200009）。改为启动 ToDesk AI 客户端 → 用户微信扫码/手机号登录 → 轮询本地 `ToDesk-Token-AI` JWT（`waitForClientToken`），直接拿 AI 令牌；不再走 uc 账号令牌交换。
+- 测试随协议重写更新，59 个全绿。
+
 ## 0.4.0 — 2026-12-06
 
 修好「客户端登录读不到」并加一键领新手任务积分。

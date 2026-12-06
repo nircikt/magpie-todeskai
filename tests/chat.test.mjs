@@ -3,7 +3,6 @@ import test from "node:test"
 
 import { composePrompt, flattenMessages, runOpenClawChat, sessionKeyFor, textOf } from "../src/chat.mjs"
 
-// 一个不连网的假网关：记录收到的帧，按方法回帧，并按脚本推事件。
 class FakeSocket {
   constructor() {
     this.listeners = new Map()
@@ -29,9 +28,7 @@ class FakeSocket {
     const frame = JSON.parse(text)
     this.frames.push(frame)
     const reply = this.replies.get(frame.method)
-    if (reply) {
-      queueMicrotask(() => reply(frame, this))
-    }
+    if (reply) queueMicrotask(() => reply(frame, this))
   }
 
   close() {
@@ -43,37 +40,23 @@ class FakeSocket {
   }
 }
 
-function makeGateway({ onChatSend, chatEvents = [], sendRejectMethods = [] } = {}) {
+function makeGateway({ chatEvents = [], sendError = null } = {}) {
   const socket = new FakeSocket()
   socket.replies.set("connect", (frame, self) => {
-    self.deliver({
-      type: "res",
-      id: frame.id,
-      ok: true,
-      payload: { type: "hello-ok", protocol: 4, server: { version: "fake" } },
-    })
+    self.deliver({ type: "res", id: frame.id, ok: true, payload: { protocol: 3 } })
   })
   socket.replies.set("sessions.create", (frame, self) => {
-    self.deliver({ type: "res", id: frame.id, ok: true, payload: { sessionKey: frame.params.key } })
-  })
-  socket.replies.set("sessions.messages.subscribe", (frame, self) => {
-    self.deliver({ type: "res", id: frame.id, ok: true, payload: { subscribed: true } })
+    self.deliver({ type: "res", id: frame.id, ok: true, payload: { sessionKey: "agent:1:test", sessionId: "test" } })
   })
   socket.replies.set("chat.send", (frame, self) => {
-    if (sendRejectMethods.includes("chat.send") && !("text" in frame.params)) {
-      self.deliver({
-        type: "res",
-        id: frame.id,
-        ok: false,
-        error: { code: "INVALID_REQUEST", message: "参数形状不对" },
-      })
+    if (sendError) {
+      self.deliver({ type: "res", id: frame.id, ok: false, error: { code: "INVALID_REQUEST", message: sendError } })
       return
     }
-    self.deliver({ type: "res", id: frame.id, ok: true, payload: { runId: "run-1", status: "ok" } })
+    self.deliver({ type: "res", id: frame.id, ok: true, payload: { runId: "run-1", status: "started" } })
     queueMicrotask(() => {
       for (const event of chatEvents) self.deliver({ type: "event", event: "chat", payload: event })
     })
-    if (onChatSend) onChatSend(frame, self)
   })
   return socket
 }
@@ -112,25 +95,25 @@ test("多轮压成一条提示词，system 提前", () => {
   assert.match(prompt, /用户：第二问$/)
 })
 
-test("会话 key 带模型名且每次不同", () => {
+test("会话 key 唯一", () => {
   const a = sessionKeyFor("kimi-k2.5")
   const b = sessionKeyFor("kimi-k2.5")
   assert.match(a, /^magpie-todeskai:kimi-k2\.5:/)
   assert.notEqual(a, b)
 })
 
-test("握手 → 建会话 → 订阅 → 发消息 → 收增量", async () => {
+test("v3 协议：connect(protocol 3) → sessions.create → chat.send(sessionKey+idempotencyKey) → 增量", async () => {
   const socket = makeGateway({
     chatEvents: [
-      { state: "delta", sessionKey: undefined, deltaText: "你" },
-      { state: "delta", deltaText: "好" },
-      { state: "final", text: "你好" },
+      { sessionKey: "agent:1:test", state: "delta", deltaText: "你" },
+      { sessionKey: "agent:1:test", state: "delta", deltaText: "好" },
+      { sessionKey: "agent:1:test", state: "final", message: { content: "你好" } },
     ],
   })
 
   const deltas = []
   const result = await runOpenClawChat({
-    token: "abcdef0123456789abcdef",
+    token: "tok_test",
     messages: [{ role: "user", content: "打个招呼" }],
     model: "kimi-k2.5",
     openSocket: openWith(socket),
@@ -141,43 +124,58 @@ test("握手 → 建会话 → 订阅 → 发消息 → 收增量", async () => 
 
   assert.deepEqual(deltas, ["你", "好"])
   assert.equal(result.text, "你好")
-  assert.deepEqual(socket.methods().slice(0, 4), ["connect", "sessions.create", "sessions.messages.subscribe", "chat.send"])
-  assert.equal(socket.frames[0].params.auth.token, "abcdef0123456789abcdef")
-  assert.equal(socket.closed, true)
+  assert.deepEqual(socket.methods(), ["connect", "sessions.create", "chat.send"])
 
-  // token 走 query
-  assert.ok(true)
+  const connect = socket.frames[0]
+  assert.equal(connect.params.minProtocol, 3)
+  assert.equal(connect.params.maxProtocol, 3)
+  assert.equal(connect.params.client.id, "webchat-ui")
+  assert.equal(connect.params.client.mode, "webchat")
+
+  const send = socket.frames[2]
+  assert.equal(send.params.sessionKey, "agent:1:test")
+  assert.ok(send.params.idempotencyKey)
+  assert.equal(send.params.message, "打个招呼")
+  assert.equal(send.params.model, "kimi-k2.5")
+  assert.equal(socket.closed, true)
 })
 
-test("chat.send 参数形状被拒时自动换下一种", async () => {
-  const socket = makeGateway({
-    sendRejectMethods: ["chat.send"],
-    chatEvents: [{ state: "final", text: "ok" }],
+test("chat 流不出字时，agent 流兜底", async () => {
+  const socket = makeGateway({})
+  socket.replies.set("chat.send", (frame, self) => {
+    self.deliver({ type: "res", id: frame.id, ok: true, payload: { runId: "r", status: "started" } })
+    queueMicrotask(() => {
+      self.deliver({ type: "event", event: "agent", payload: { sessionKey: "agent:1:test", stream: "assistant", data: { delta: "收到" } } })
+      self.deliver({ type: "event", event: "chat", payload: { sessionKey: "agent:1:test", state: "final", message: { content: "收到" } } })
+    })
   })
 
+  const deltas = []
   const result = await runOpenClawChat({
-    token: "abcdef0123456789abcdef",
+    token: "tok_test",
     messages: [{ role: "user", content: "hi" }],
     openSocket: openWith(socket),
+    onDelta: (delta) => deltas.push(delta),
     timeoutMs: 5000,
     idleTimeoutMs: 2000,
   })
-
-  const sends = socket.frames.filter((frame) => frame.method === "chat.send")
-  assert.ok(sends.length >= 2, "应该重试过参数形状")
-  assert.ok(sends.some((frame) => "text" in frame.params))
-  assert.equal(result.text, "ok")
+  assert.deepEqual(deltas, ["收到"])
+  assert.equal(result.text, "收到")
 })
 
 test("上游 error 事件变成异常", async () => {
-  const socket = makeGateway({
-    chatEvents: [{ state: "error", errorMessage: "余额不足" }],
+  const socket = makeGateway({})
+  socket.replies.set("chat.send", (frame, self) => {
+    self.deliver({ type: "res", id: frame.id, ok: true, payload: { runId: "r", status: "started" } })
+    queueMicrotask(() => {
+      self.deliver({ type: "event", event: "chat", payload: { sessionKey: "agent:1:test", state: "error", errorMessage: "余额不足" } })
+    })
   })
 
   await assert.rejects(
     () =>
       runOpenClawChat({
-        token: "abcdef0123456789abcdef",
+        token: "tok_test",
         messages: [{ role: "user", content: "hi" }],
         openSocket: openWith(socket),
         timeoutMs: 5000,
@@ -187,11 +185,26 @@ test("上游 error 事件变成异常", async () => {
   )
 })
 
+test("chat.send 被拒时直接抛错", async () => {
+  const socket = makeGateway({ sendError: "bad params" })
+  await assert.rejects(
+    () =>
+      runOpenClawChat({
+        token: "tok_test",
+        messages: [{ role: "user", content: "hi" }],
+        openSocket: openWith(socket),
+        timeoutMs: 5000,
+        idleTimeoutMs: 2000,
+      }),
+    /bad params/,
+  )
+})
+
 test("没有用户消息直接报错，不碰网络", async () => {
   await assert.rejects(
     () =>
       runOpenClawChat({
-        token: "abcdef0123456789abcdef",
+        token: "tok_test",
         messages: [{ role: "system", content: "only system" }],
         openSocket: () => {
           throw new Error("不该建连接")

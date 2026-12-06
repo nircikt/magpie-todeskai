@@ -10,9 +10,16 @@
 // 只读、不写。优先读 LevelDB；找不到再扫客户端进程内存（marvis 同款 ReadProcessMemory）。
 // 两个都失败 → 明确报错，绝不编造令牌。
 
-import { readdirSync, readFileSync, openSync, fstatSync, readSync, closeSync, statSync } from "node:fs"
+import { readdirSync, readFileSync, existsSync, openSync, fstatSync, readSync, closeSync, statSync } from "node:fs"
 import { join } from "node:path"
 import { TodeskError } from "./errors.mjs"
+
+function tryPaths(paths) {
+  for (const path of paths) {
+    if (path && existsSync(path)) return path
+  }
+  return ""
+}
 
 export const ACCESS_KEY = "ToDesk-Token-AI"
 export const REFRESH_KEY = "Refresh-Token-AI"
@@ -291,6 +298,40 @@ export function readFromClientDisk() {
     }
   }
   return { token: "", refreshToken: "", source: "", seenLogs: seen.length }
+}
+
+/**
+ * 等客户端登录态：每 2 秒读一次 leveldb，直到拿到 token 或超时。
+ * 微信扫码登录走这条：启动客户端 → 用户扫码 → 这里轮询到 JWT。
+ */
+export async function waitForClientToken({ timeoutMs = 300000, pollMs = 2000, signal } = {}) {
+  const startedAt = Date.now()
+  let last = null
+  while (Date.now() - startedAt < timeoutMs) {
+    if (signal?.aborted) throw new TodeskError("已取消", { status: 499 })
+    last = readFromClientDisk()
+    if (last.token) return last
+    await new Promise((resolve) => setTimeout(resolve, pollMs))
+  }
+  throw new TodeskError(
+    `等了 ${Math.round(timeoutMs / 1000)} 秒没读到客户端登录态。确认 ToDesk AI 客户端已登录（微信扫码 / 手机号都行），再点一次登录。`,
+    { status: 504 },
+  )
+}
+
+/** 找到 ToDesk AI 客户端可执行文件（微信扫码登录会启动它） */
+export function findClientExecutable() {
+  const candidates = [
+    "D:\\todeskai\\ToDesk AI\\ToDeskAI_Desktop.exe",
+    "D:\\todeskai\\ToDesk AI\\ToDeskAI.exe",
+  ]
+  for (const drive of ["C", "D", "E"]) {
+    candidates.push(`${drive}:\\Program Files\\ToDesk AI\\ToDeskAI_Desktop.exe`)
+    candidates.push(`${drive}:\\Program Files (x86)\\ToDesk AI\\ToDeskAI_Desktop.exe`)
+  }
+  const localAppData = process.env.LOCALAPPDATA || ""
+  if (localAppData) candidates.push(join(localAppData, "ToDeskAI", "ToDeskAI_Desktop.exe"))
+  return tryPaths(candidates)
 }
 
 export async function clientLoginAvailable() {

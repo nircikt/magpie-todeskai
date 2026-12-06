@@ -12,7 +12,7 @@
 import { AI_API, PROVIDER, PROVIDER_NAME, siteSnapshot } from "./src/context.mjs"
 import { exchangeAiApiToken, fetchAvailableModels, fetchUser, ucPasswordLogin } from "./src/api.mjs"
 import { findBrowser, openLoginAndReadToken } from "./src/browser.mjs"
-import { clientLoginAvailable, importFromClient } from "./src/client.mjs"
+import { clientLoginAvailable, findClientExecutable, importFromClient, waitForClientToken } from "./src/client.mjs"
 import { accountLabel, isExpired, maskToken, normalizeCredential } from "./src/credential.mjs"
 import { runOpenClawChat, sessionKeyFor } from "./src/chat.mjs"
 import { CODES, errorResponse, jsonError, notImplemented, signInRequired } from "./src/errors.mjs"
@@ -256,31 +256,37 @@ export const TodeskPlugin = async (_context = {}, pluginOptions) => {
         },
         {
           type: "oauth",
-          label: "微信扫码 / 二维码登录（浏览器）",
+          label: "微信扫码 / 客户端登录（读取 AI 令牌）",
           async authorize() {
-            const browserPath = findBrowser()
+            const exe = findClientExecutable()
+            const running = await clientLoginAvailable()
             return {
               url: "",
               opened: true,
               method: "auto",
-              instructions: browserPath
-                ? "会打开一个独立的浏览器窗口（uc.todeskai.com 登录页）。用微信扫码（或窗口里的手机号登录都行），登录成功后回到这里点「继续」，插件会自动取令牌并关掉窗口。"
-                : "没找到 Chrome / Edge。装一个 Chromium 内核浏览器，或改用「手机号 + 密码」登录。",
+              instructions: running
+                ? "已检测到本机 ToDesk AI 客户端的登录态，正在读取 AI 令牌…"
+                : exe
+                  ? `会打开 ToDesk AI 客户端，请在里面用微信扫码（或手机号）登录。登录成功后插件自动读取 AI 令牌，不用回到浏览器。` +
+                    (exe ? `\n客户端：${exe}` : "")
+                  : "本机没找到 ToDesk AI 客户端。请先安装并登录客户端，或改用「粘贴访问令牌」。",
               async callback() {
-                if (!findBrowser()) {
-                  return { type: "failed", error: "没找到 Chrome/Edge：装一个 Chromium 内核浏览器，或改用「手机号 + 密码」。" }
-                }
                 try {
-                  const found = await openLoginAndReadToken({})
-                  if (!found.token) {
-                    return { type: "failed", error: "浏览器里没等到登录态：确认已在打开的窗口里登录成功，再点一次登录。" }
+                  if (exe) {
+                    try {
+                      const { spawn } = await import("node:child_process")
+                      spawn(exe, [], { detached: true, stdio: "ignore", windowsHide: true }).unref()
+                    } catch {
+                      // 启动失败也继续等——用户可能已经手动开着
+                    }
                   }
-                  const resolved = await accountLoginToAiApi({
-                    accountToken: found.token,
-                    refreshToken: found.refreshToken,
-                  })
+                  const found = await waitForClientToken({ timeoutMs: 300000 })
+                  if (!found.token) {
+                    return { type: "failed", error: "没读到 AI 令牌：请在 ToDesk AI 客户端里完成登录。" }
+                  }
+                  const resolved = await resolveLoginState({ token: found.token, refreshToken: found.refreshToken })
                   if (!resolved.ok) return { type: "failed", error: resolved.error }
-                  return successFromResolved(resolved, "浏览器扫码")
+                  return successFromResolved(resolved, "微信扫码 / 客户端登录")
                 } catch (error) {
                   return { type: "failed", error: String(error?.message || error) }
                 }

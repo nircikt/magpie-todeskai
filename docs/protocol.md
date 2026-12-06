@@ -115,6 +115,29 @@ event { type:"event", event, payload, seq? }
 
 插件链（`src/session.mjs` 的 `accountLoginToAiApi`）：uc 登录拿到账号令牌 → 先直连 `/aiApi/user/get`；不行 → `login/token` 交换 → 再验。交换接口是 ToDesk 桌面壳给网页端注入令牌的同一条路。
 
+## 4.2 OpenClaw 网关真实协议 v3（0.5.0 实测修正）
+
+用真实客户端 token 握手/对话，得到确切参数（此前 v4 是错的）：
+
+```
+connect: {minProtocol:3, maxProtocol:3,
+          client:{id:"webchat-ui", mode:"webchat", platform:"web", version:…},
+          role:"operator", scopes:["operator.read","operator.write"], auth:{token}}
+  → id/mode 是白名单常量：magpie-todeskai/operator 报 INVALID_REQUEST，4.x 报 protocol mismatch
+  → webchat-ui/webchat 和 cli/cli 都接受，实测协商 protocol=3
+
+sessions.create {key} → {sessionKey:"agent:<userId>:<uuid>"}
+chat.send {sessionKey, idempotencyKey, message:"用户文本"} → {runId, status:"started"}
+  ⚠ external user 不能调 sessions.messages.subscribe（method not allowed）
+  ⚠ 必须有 idempotencyKey；参数名是 message 不是 key/text
+
+事件流：chat {state:"delta", deltaText} → chat {state:"final", message.content}
+       agent {stream:"assistant", data:{text,delta}}（同一路文本，与 chat 二选一累加）
+       balance.change {change_way:"agent", amount:-1, remark:"会话任务"}（每次对话扣积分）
+```
+
+实测一次对话：4.1 秒返回「收到」，积分 2331→2330。
+
 ## 5. 已验证 / 未验证
 
 | 项 | 状态 | 证据 |
