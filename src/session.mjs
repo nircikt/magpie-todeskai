@@ -4,7 +4,7 @@
 // /aiApi/user/get —— 通过才算成功（返回昵称/uid/到期时间）；token 已过期但带
 // refresh_token 的，先 /aiApi/user/refresh_token/update 换新再验。
 
-import { fetchUser, refreshAccessToken } from "./api.mjs"
+import { exchangeAiApiToken, fetchUser, refreshAccessToken } from "./api.mjs"
 import { isExpired, normalizeCredential } from "./credential.mjs"
 import { TodeskError } from "./errors.mjs"
 
@@ -13,6 +13,42 @@ export function parsePastedLogin(text) {
   const normalized = normalizeCredential(text)
   if (!normalized.ok) return null
   return { token: normalized.credential.token, refreshToken: normalized.credential.refreshToken }
+}
+
+/**
+ * ToDesk 账号令牌 → aiApi 令牌。
+ * 先直连 /aiApi/user/get 试；不行就走交换口 POST /aiApi/user/login/token {token}（
+ * 实测缺 token 报 `"token" is required`，假 token 报 200009 —— 收的就是账号令牌）。
+ */
+export async function accountLoginToAiApi({ accountToken, refreshToken = "", signal } = {}) {
+  const token = String(accountToken || "").trim()
+  if (!token) return { ok: false, error: "登录响应里没有 token" }
+
+  // 1) 直连
+  try {
+    const user = await fetchUser({ token, signal })
+    return { ok: true, token, refreshToken, user, note: "（账号令牌直连）" }
+  } catch {
+    // 落到交换
+  }
+
+  // 2) 交换
+  try {
+    const swapped = await exchangeAiApiToken({ token, signal })
+    if (!swapped.token) {
+      return { ok: false, error: "交换接口没返回 access token" }
+    }
+    const user = await fetchUser({ token: swapped.token, signal })
+    return {
+      ok: true,
+      token: swapped.token,
+      refreshToken: swapped.refreshToken || refreshToken,
+      user,
+      note: "（账号令牌交换）",
+    }
+  } catch (error) {
+    return { ok: false, error: `这个账号在 AI 侧不可用：${String(error?.message || error)}` }
+  }
 }
 
 export async function resolveLoginState({ token, refreshToken, signal } = {}) {

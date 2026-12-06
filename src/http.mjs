@@ -91,6 +91,7 @@ export async function request(base, path, { token, method = "GET", body, query, 
       throw new TodeskError(messageOf(payload) || `ToDesk 返回 code=${code}`, {
         status,
         code: status === 401 ? "SESSION_EXPIRED" : "upstream_error",
+        business: String(code),
       })
     }
     if ("data" in payload) return payload.data

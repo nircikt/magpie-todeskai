@@ -30,12 +30,13 @@ export function notImplemented(path) {
 }
 
 export class TodeskError extends Error {
-  constructor(message, { status = 502, code = CODES.upstream, retryable = false } = {}) {
+  constructor(message, { status = 502, code = CODES.upstream, retryable = false, business = "" } = {}) {
     super(String(message ?? "未知错误"))
     this.name = "TodeskError"
     this.status = status
     this.code = code
     this.retryable = retryable
+    this.business = business // 上游业务错误码（如 400011）
   }
 }
 

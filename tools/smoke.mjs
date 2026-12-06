@@ -34,9 +34,9 @@ const provider = plugin.provider
 
 check("入口导出插件函数", () => assert.equal(typeof TodeskPlugin, "function"))
 check("provider id 是 todeskai", () => assert.equal(provider.id, "todeskai"))
-check("登录方法 ≥3 条（粘贴 / 客户端导入 / 浏览器粘贴）", () => {
+check("登录方法 ≥5 条（粘贴 / 客户端导入 / 浏览器粘贴 / 手机号密码 / 微信扫码）", () => {
   const methods = auth.methods
-  assert.ok(methods.length >= 3, `只有 ${methods.length} 条`)
+  assert.ok(methods.length >= 5, `只有 ${methods.length} 条`)
   for (const method of methods) {
     assert.equal(typeof method.authorize, "function")
     assert.ok(method.label)

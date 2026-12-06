@@ -10,13 +10,14 @@
 // ⚠ 入口只导出两个符号：TodeskPlugin 与 _internal。多一个函数 magpie 会当成第二个插件。
 
 import { AI_API, PROVIDER, PROVIDER_NAME, siteSnapshot } from "./src/context.mjs"
-import { fetchAvailableModels, fetchUser } from "./src/api.mjs"
+import { exchangeAiApiToken, fetchAvailableModels, fetchUser, ucPasswordLogin } from "./src/api.mjs"
+import { findBrowser, openLoginAndReadToken } from "./src/browser.mjs"
 import { clientLoginAvailable, importFromClient } from "./src/client.mjs"
 import { accountLabel, isExpired, maskToken, normalizeCredential } from "./src/credential.mjs"
 import { runOpenClawChat, sessionKeyFor } from "./src/chat.mjs"
 import { CODES, errorResponse, jsonError, notImplemented, signInRequired } from "./src/errors.mjs"
 import { fallbackModels, fromAvailableModels, modelListOf } from "./src/models.mjs"
-import { parsePastedLogin, resolveLoginState } from "./src/session.mjs"
+import { accountLoginToAiApi, parsePastedLogin, resolveLoginState } from "./src/session.mjs"
 import { readUsage } from "./src/usage.mjs"
 
 const PROVIDER_SDK = "@ai-sdk/openai-compatible"
@@ -81,11 +82,7 @@ function usageOfText(promptText, completionText) {
 
 // 登录收口：任何一条登录路拿到的 {token, refreshToken} 都必须先过 /aiApi/user/get 校验
 // （过期自动 refresh），通过才返回 success，并把登录态（昵称 / uid / 来源）写进 metadata。
-async function completeLogin(found, note = "") {
-  const resolved = await resolveLoginState({ token: found.token, refreshToken: found.refreshToken })
-  if (!resolved.ok) {
-    return { type: "failed", error: resolved.error }
-  }
+function successFromResolved(resolved, via = "") {
   const label = accountLabel(resolved.user) || maskToken(resolved.token)
   return {
     type: "success",
@@ -98,10 +95,17 @@ async function completeLogin(found, note = "") {
       state: "verified",
       ...(resolved.refreshToken ? { refreshToken: resolved.refreshToken } : {}),
       ...(resolved.note ? { note: resolved.note } : {}),
-      ...(found.source ? { source: found.source } : {}),
-      ...(note ? { loginVia: note } : {}),
+      ...(via ? { loginVia: via } : {}),
     },
   }
+}
+
+async function completeLogin(found, note = "") {
+  const resolved = await resolveLoginState({ token: found.token, refreshToken: found.refreshToken })
+  if (!resolved.ok) {
+    return { type: "failed", error: resolved.error }
+  }
+  return successFromResolved(resolved, note)
 }
 
 export const TodeskPlugin = async (_context = {}, pluginOptions) => {
@@ -201,6 +205,82 @@ export const TodeskPlugin = async (_context = {}, pluginOptions) => {
                     )
                   }
                   return await completeLogin(found, "浏览器控制台")
+                } catch (error) {
+                  return { type: "failed", error: String(error?.message || error) }
+                }
+              },
+            }
+          },
+        },
+        {
+          type: "api",
+          label: "手机号 + 密码登录",
+          prompts: [
+            {
+              type: "text",
+              key: "account",
+              message: "手机号",
+              placeholder: "11 位手机号",
+              validate: (value) =>
+                /^1[3-9]\d{9}$/.test(String(value || "").trim()) ? undefined : "填 11 位手机号",
+            },
+            {
+              type: "password",
+              key: "password",
+              message: "密码",
+              placeholder: "ToDesk 账号密码",
+            },
+          ],
+          async authorize(inputs) {
+            const account = String(inputs?.account || "").trim()
+            const password = String(inputs?.password || "")
+            if (!account || !password) return { type: "failed", error: "手机号和密码都要填" }
+            try {
+              const credential = await ucPasswordLogin({ account, password })
+              if (!credential.token) return { type: "failed", error: "登录成功但响应里没有 token" }
+              const resolved = await accountLoginToAiApi({
+                accountToken: credential.token,
+                refreshToken: credential.refreshToken,
+              })
+              if (!resolved.ok) return { type: "failed", error: resolved.error }
+              return successFromResolved(resolved, "手机号+密码")
+            } catch (error) {
+              const business = String(error?.business || "")
+              const hint =
+                business === "400010" || business === "400011"
+                  ? "账号或密码不对（400010/400011）。也可以先打开 uc.todeskai.com 确认能正常登录。"
+                  : ""
+              return { type: "failed", error: `${String(error?.message || error)}${hint ? ` ${hint}` : ""}` }
+            }
+          },
+        },
+        {
+          type: "oauth",
+          label: "微信扫码 / 二维码登录（浏览器）",
+          async authorize() {
+            const browserPath = findBrowser()
+            return {
+              url: "",
+              opened: true,
+              method: "auto",
+              instructions: browserPath
+                ? "会打开一个独立的浏览器窗口（uc.todeskai.com 登录页）。用微信扫码（或窗口里的手机号登录都行），登录成功后回到这里点「继续」，插件会自动取令牌并关掉窗口。"
+                : "没找到 Chrome / Edge。装一个 Chromium 内核浏览器，或改用「手机号 + 密码」登录。",
+              async callback() {
+                if (!findBrowser()) {
+                  return { type: "failed", error: "没找到 Chrome/Edge：装一个 Chromium 内核浏览器，或改用「手机号 + 密码」。" }
+                }
+                try {
+                  const found = await openLoginAndReadToken({})
+                  if (!found.token) {
+                    return { type: "failed", error: "浏览器里没等到登录态：确认已在打开的窗口里登录成功，再点一次登录。" }
+                  }
+                  const resolved = await accountLoginToAiApi({
+                    accountToken: found.token,
+                    refreshToken: found.refreshToken,
+                  })
+                  if (!resolved.ok) return { type: "failed", error: resolved.error }
+                  return successFromResolved(resolved, "浏览器扫码")
                 } catch (error) {
                   return { type: "failed", error: String(error?.message || error) }
                 }
@@ -420,8 +500,14 @@ export const _internal = {
   optionsOf,
   catalogFor,
   completeLogin,
+  successFromResolved,
   parsePastedLogin,
   resolveLoginState,
+  accountLoginToAiApi,
   importFromClient,
   clientLoginAvailable,
+  ucPasswordLogin,
+  exchangeAiApiToken,
+  findBrowser,
+  openLoginAndReadToken,
 }

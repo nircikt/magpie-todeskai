@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { parsePastedLogin, resolveLoginState } from "../src/session.mjs"
+import { accountLoginToAiApi, parsePastedLogin, resolveLoginState } from "../src/session.mjs"
 
 const TOKEN = "tok_" + "y".repeat(40)
 const REFRESH = "ref_" + "z".repeat(30)
@@ -108,4 +108,58 @@ test("粘贴内容：JSON / 请求头 / 裸 token / query", () => {
   })
   assert.equal(parsePastedLogin("就这两句话"), null)
   assert.equal(parsePastedLogin(""), null)
+})
+
+test("账号令牌直连 aiApi 成功", async () => {
+  mockFetch({ "/aiApi/user/get": { data: { nickname: "直连" } } })
+  try {
+    const result = await accountLoginToAiApi({ accountToken: TOKEN })
+    assert.equal(result.ok, true)
+    assert.equal(result.note, "（账号令牌直连）")
+    assert.equal(result.token, TOKEN)
+  } finally {
+    delete globalThis.fetch
+  }
+})
+
+test("账号令牌直连失败 → 走交换口 → 成功", async () => {
+  const calls = []
+  // 直连 /user/get 第一次 401，交换后第二次成功
+  globalThis.fetch = async (url) => {
+    const path = String(url).replace(/^https?:\/\/[^/]+/, "")
+    calls.push({ path })
+    if (path === "/aiApi/user/get") {
+      const firstAttempt = calls.filter((c) => c.path === "/aiApi/user/get").length === 1
+      const code = firstAttempt ? 200007 : 0
+      return new Response(JSON.stringify({ code, data: firstAttempt ? {} : { nickname: "交换成功" } }), { status: 200 })
+    }
+    if (path === "/aiApi/user/login/token") {
+      return new Response(JSON.stringify({ code: 0, data: { access_token: TOKEN, refresh_token: REFRESH } }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ code: 404 }), { status: 200 })
+  }
+  try {
+    const result = await accountLoginToAiApi({ accountToken: TOKEN })
+    assert.equal(result.ok, true)
+    assert.equal(result.note, "（账号令牌交换）")
+    assert.equal(result.token, TOKEN)
+    assert.equal(result.refreshToken, REFRESH)
+    assert.ok(calls.some((c) => c.path === "/aiApi/user/login/token"))
+  } finally {
+    delete globalThis.fetch
+  }
+})
+
+test("账号令牌两头都不行 → 明确失败", async () => {
+  mockFetch({
+    "/aiApi/user/get": { status: 401, code: 200007, msg: "no" },
+    "/aiApi/user/login/token": { status: 401, code: 200009, msg: "Client token is invalid or expired" },
+  })
+  try {
+    const result = await accountLoginToAiApi({ accountToken: TOKEN })
+    assert.equal(result.ok, false)
+    assert.match(result.error, /Client token is invalid/)
+  } finally {
+    delete globalThis.fetch
+  }
 })

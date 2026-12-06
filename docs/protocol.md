@@ -103,6 +103,18 @@ event { type:"event", event, payload, seq? }
 4. 拿不到再扫进程内存（ReadProcessMemory 只读，marvis 同款 C# 扫描器，needle = 两个键名 + `"token"`）；
 5. 一律过 `src/session.mjs` 的 `/aiApi/user/get` 校验，过期自动 refresh。
 
+## 4.1 手机号 / 微信登录链（0.3.0 新增）
+
+| 步骤 | 端点 | 实测证据 |
+|---|---|---|
+| uc 登录（手机号+密码） | `POST uc.todeskai.com/api/user/login {account,password}` | 缺 `account` 报 `"account" is required`；错密码回 `code 400011` |
+| 短信验证码发送 | `POST /api/transmit {url:"/api/internal/phone/phonecode", params:{phone}}` | 未注册手机号回 400011，无验证码门槛（重复触发才可能要图形验证码） |
+| 微信/二维码 | `/api/login/qrcodeImg {id,platform:"web",os:"windows"}` → 轮询 `/api/login/isReadyWeb/{id}` → `/api/qrcode/token/{id}` | uc-app.js 的 K/J/Y 三个函数（经 `/api/transmit` 转发） |
+| 账号令牌 → AI 令牌交换 | `POST ai.todeskai.com/aiApi/user/login/token {token}` | 缺 token：400 `"token" is required`；假 token：401 `200009 Client token is invalid or expired` |
+| uc 站令牌键 | localStorage `ToDesk-Token` / `Refresh-Token` | uc-app.js：`localStorage.setItem("ToDesk-Token", r.token||r.access_token)` |
+
+插件链（`src/session.mjs` 的 `accountLoginToAiApi`）：uc 登录拿到账号令牌 → 先直连 `/aiApi/user/get`；不行 → `login/token` 交换 → 再验。交换接口是 ToDesk 桌面壳给网页端注入令牌的同一条路。
+
 ## 5. 已验证 / 未验证
 
 | 项 | 状态 | 证据 |

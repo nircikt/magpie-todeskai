@@ -131,3 +131,38 @@ export async function fetchUcGroupBuyProducts({ token, signal }) {
 export async function fetchUcTeamInfo({ token, signal }) {
   return request(UC_BASE, "/api/team/info", { token, signal })
 }
+
+// ---------- uc 账号登录（手机号+密码）与 aiApi 令牌交换 ----------
+//
+// 证据（docs/protocol.md §2/§4）：
+//   · uc 登录：POST /api/user/login {account, password}；错误码 400010/400011 = 账号或密码不对
+//   · aiApi 交换：POST /aiApi/user/login/token {token}，缺 token 报 `"token" is required`，
+//     假 token 报 200009 `Client token is invalid or expired` —— 收的就是 ToDesk 账号令牌
+
+export function tokenFieldsOf(payload) {
+  const root = payload?.data && typeof payload.data === "object" ? payload.data : payload || {}
+  return {
+    token: String(root.token || root.access_token || root.accessToken || ""),
+    refreshToken: String(root.refresh_token || root.refreshToken || ""),
+  }
+}
+
+export async function ucPasswordLogin({ account, password, signal }) {
+  const data = await request(UC_BASE, "/api/user/login", {
+    method: "POST",
+    body: { account: String(account || "").trim(), password: String(password || "") },
+    signal,
+    timeoutMs: 25000,
+  })
+  return tokenFieldsOf(data)
+}
+
+export async function exchangeAiApiToken({ token, signal }) {
+  const data = await request(AI_API, "/user/login/token", {
+    method: "POST",
+    body: { token: String(token || "").trim() },
+    signal,
+    timeoutMs: 25000,
+  })
+  return tokenFieldsOf(data)
+}

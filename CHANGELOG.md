@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0 — 2026-12-06
+
+登录方式从 3 条扩到 5 条：补上手机号 + 密码、微信扫码（浏览器）。
+
+- **手机号 + 密码**：直连 `uc.todeskai.com/api/user/login {account,password}`，拿账号令牌后自动走 `POST /aiApi/user/login/token {token}` 换成 AI 侧令牌再校验（交换口是实测出来的：缺 token 报 `"token" is required`、假 token 报 `200009 Client token is invalid or expired`）；400010/400011 映射成「账号或密码不对」
+- **微信扫码 / 二维码（浏览器）**：隔离 Chrome/Edge + CDP，打开 uc 登录页，轮询 localStorage `ToDesk-Token`，拿到即换令牌；`src/browser.mjs` 新增（findBrowser 走注册表 App Paths + 常见路径，实测命中本机 Chrome）
+- `src/session.mjs` 新增 `accountLoginToAiApi`：账号令牌先直连 `/aiApi/user/get`，不行再交换，两头都不行给明确错误
+- 测试：39 → 44（账号令牌直连/交换/双失败、CDP ws 地址解析、findBrowser 形状）
+- README 登录章节改为五条路 + 每条路的失败提示
+
 ## 0.2.0 — 2026-12-06
 
 登录方式扩到三条，全部先读登录态再确认成功（参考 magpie-marvis 的登录设计）。

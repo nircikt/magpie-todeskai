@@ -32,7 +32,7 @@ magpie plugin login todeskai        # 粘一条访问令牌
 | `doubao-2.0-lite` | 日常助理与高性价比 |
 | `step-3.5-flash` | 高速低成本底座 |
 
-## 登录方式（三条路，任选其一）
+## 登录方式（五条路，任选其一）
 
 **1. 从本机客户端导入（推荐，一键）**
 
@@ -41,7 +41,17 @@ magpie plugin login todeskai        # 粘一条访问令牌
 - 读不到就扫客户端进程内存（`ToDeskAI_Desktop.exe` / `ToDeskAI.exe` / `zagent.exe`，ReadProcessMemory 只读扫描，不需要管理员）；
 - 拿到令牌后**必须过 `/aiApi/user/get` 校验**才算登录成功；token 过期且带 refresh_token 的会自动换新再验。
 
-**2. 浏览器登录（控制台复制）**
+**2. 手机号 + 密码登录**
+
+直接用 ToDesk 账号密码登（uc.todeskai.com 的口令），登录成功拿到账号令牌后，自动走
+`POST /aiApi/user/login/token {token}` 换成 AI 侧令牌再校验。输错账号密码会明确提示
+（400010/400011）；如果站点要求图形验证码，这条会提示你改用第 4 条（浏览器里登录）。
+
+**3. 微信扫码 / 二维码登录（浏览器）**
+
+自动打开一个**独立的** Chrome/Edge 窗口（uc.todeskai.com 登录页），微信扫码（或窗口里手机号登录）成功后点「继续」，插件轮询到 `ToDesk-Token` 就自动换令牌、关窗口。不碰日常浏览器。
+
+**4. 浏览器登录（控制台复制）**
 
 在客户端窗口按 `F12` → Console 粘贴这一行回车：
 ```js
@@ -49,7 +59,7 @@ JSON.stringify({token:localStorage.getItem('ToDesk-Token-AI'),refresh_token:loca
 ```
 复制输出的 JSON 粘回来（或粘一条 `authorization: Bearer …` 请求头也行）。
 
-**3. 粘贴访问令牌**
+**5. 粘贴访问令牌**
 
 裸 token、`Bearer …`、整行请求头、`{token, refresh_token}` JSON、query string 全认。
 
@@ -94,18 +104,19 @@ src/http.mjs         请求封装（裸 token、{code,data} 拆包）
 src/api.mjs          aiApi + uc 站接口
 src/chat.mjs         OpenClaw 网关客户端（握手 → 建会话 → 订阅 → chat.send → 增量）
 src/client.mjs       客户端导入：WebView2 LevelDB 直读 + 进程内存扫描兜底
-src/session.mjs      登录态校验（/user/get + 过期自动 refresh + 粘贴解析）
+src/session.mjs      登录态校验（/user/get + 过期自动 refresh + 账号令牌交换 + 粘贴解析）
+src/browser.mjs      隔离浏览器 + CDP：微信扫码/二维码登录
 src/models.mjs       目录映射与兜底
 src/usage.mjs        积分/额度窗口
 panel/overview.html  功能与活动面板
 docs/protocol.md     接口摸底与验证状态
 docs/site.md         官网功能/活动清单（面板的数据来源）
 tools/smoke.mjs      冒烟：按 magpie 的调用方式跑一遍；--live 会真连网关
-tests/               39 个单测（含假网关、假 LevelDB 日志，全离线）
+tests/               44 个单测（含假网关、假 LevelDB 日志，全离线）
 ```
 
 ```bash
-node --test                 # 39 passed
+node --test                 # 44 passed
 node tools/smoke.mjs        # 11/11
 ```
 
