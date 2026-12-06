@@ -1,7 +1,10 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 
-import { findBrowser, parseDevToolsUrl } from "../src/browser.mjs"
+import { findBrowser, findPageTarget, httpEndpointOf, parseDevToolsUrl, readDevToolsActivePort } from "../src/browser.mjs"
 
 test("从浏览器 stderr 抠 DevTools ws 地址", () => {
   const sample =
@@ -15,8 +18,45 @@ test("从浏览器 stderr 抠 DevTools ws 地址", () => {
   assert.equal(parseDevToolsUrl(""), "")
 })
 
-test("findBrowser 在本机至少能发现一个 Chromium", () => {
-  // 这台机器装了 Chrome / Edge 才会命中；断言不抛且返回字符串（允许空串，避免在无浏览器环境误报）
-  const path = findBrowser()
-  assert.equal(typeof path, "string")
+test("ws 地址换算 http 端点", () => {
+  assert.equal(httpEndpointOf("ws://127.0.0.1:52463/devtools/browser/abc"), "http://127.0.0.1:52463")
+  assert.equal(httpEndpointOf("not a url"), "")
 })
+
+test("从 DevToolsActivePort 文件读端口（--remote-debugging-port=0 的可靠入口）", () => {
+  const dir = mkdtempSync(join(tmpdir(), "todeskai-port-test-"))
+  try {
+    writeFileSync(join(dir, "DevToolsActivePort"), "61326\n/devtools/browser/974a8f27-e2e5\n", "utf8")
+    assert.equal(readDevToolsActivePort(dir), "ws://127.0.0.1:61326/devtools/browser/974a8f27-e2e5")
+
+    writeFileSync(join(dir, "DevToolsActivePort"), "garbage\n", "utf8")
+    assert.equal(readDevToolsActivePort(dir), "")
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+  assert.equal(readDevToolsActivePort(join(tmpdir(), "definitely-not-here-" + Date.now())), "")
+})
+
+test("findPageTarget 挑 page target，并优先 uc.todeskai.com", async () => {
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async () => {
+    return new Response(
+      JSON.stringify([
+        { type: "browser", url: "devtools://browser", webSocketDebuggerUrl: "ws://b/1" },
+        { type: "page", url: "chrome://newtab/", webSocketDebuggerUrl: "ws://p/newtab" },
+        { type: "page", url: "https://uc.todeskai.com/login", webSocketDebuggerUrl: "ws://p/uc" },
+      ]),
+      { status: 200 },
+    )
+  }
+  try {
+    assert.equal(await findPageTarget("http://127.0.0.1:1", { timeoutMs: 2000 }), "ws://p/uc")
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test("findBrowser 返回字符串（有浏览器就是路径，没有就是空串）", () => {
+  assert.equal(typeof findBrowser(), "string")
+})
+

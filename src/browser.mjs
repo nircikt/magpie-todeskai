@@ -5,7 +5,7 @@
 // `navigator.webdriver` 会保持正常值；窗口关掉后临时 profile 删除。
 
 import { spawn, execFileSync } from "node:child_process"
-import { existsSync, mkdtempSync, rmSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { TodeskError } from "./errors.mjs"
@@ -77,6 +77,58 @@ export function parseDevToolsUrl(text) {
   return match ? match[1] : ""
 }
 
+/** ws://127.0.0.1:PORT/devtools/browser/<id> → http://127.0.0.1:PORT */
+export function httpEndpointOf(wsUrl) {
+  try {
+    const url = new URL(wsUrl)
+    return `${url.protocol === "wss:" ? "https" : "http"}://${url.host}`
+  } catch {
+    return ""
+  }
+}
+
+/**
+ * 从 profile 目录的 `DevToolsActivePort` 读出真实端口。
+ * ⚠ `--remote-debugging-port=0` 时 Chrome 不一定把 "DevTools listening on" 打到 stderr，
+ *   但一定会写这个文件：第一行端口，第二行 browser ws 路径。
+ */
+export function readDevToolsActivePort(profileDir) {
+  try {
+    const text = readFileSync(join(profileDir, "DevToolsActivePort"), "utf8")
+    const [portLine, wsPath] = text.split(/\r?\n/)
+    const port = Number(String(portLine || "").trim())
+    if (!Number.isFinite(port) || port <= 0) return ""
+    const path = String(wsPath || "").trim()
+    return `ws://127.0.0.1:${port}${path.startsWith("/") ? path : `/devtools/browser${path ? `/${path}` : ""}`}`
+  } catch {
+    return ""
+  }
+}
+
+/**
+ * 取页面级 target 的 ws 地址。
+ * ⚠ 必须连 **page** target：`Runtime.evaluate` / `Page.*` 在 browser target 上不存在，
+ *   连错了只会一直报 "wasn't found"，然后轮询到超时（0.3.0 的坑）。
+ */
+export async function findPageTarget(httpEndpoint, { timeoutMs = 15000, urlPrefix = "http" } = {}) {
+  const startedAt = Date.now()
+  while (Date.now() - startedAt < timeoutMs) {
+    try {
+      const response = await fetch(`${httpEndpoint}/json/list`)
+      const list = await response.json()
+      const pages = (Array.isArray(list) ? list : []).filter(
+        (entry) => entry?.type === "page" && String(entry.url || "").startsWith(urlPrefix) && entry.webSocketDebuggerUrl,
+      )
+      const preferred = pages.find((entry) => String(entry.url).includes("uc.todeskai.com")) || pages[0]
+      if (preferred) return preferred.webSocketDebuggerUrl
+    } catch {
+      // 端口还没起好，继续等
+    }
+    await new Promise((resolve) => setTimeout(resolve, 400))
+  }
+  return ""
+}
+
 let cdpSeq = 0
 
 /** 最简 CDP 客户端：连上后发 method/params，按 id 对回应 */
@@ -124,7 +176,7 @@ export async function connectCdp(wsUrl) {
 
 /**
  * 打开隔离浏览器 → 等用户登录 → 轮询 localStorage 直到拿到令牌。
- * @returns {Promise<{token: string, refreshToken: string, profileDir: string}>}
+ * @returns {Promise<{token: string, refreshToken: string, keys: string[]}>}
  */
 export async function openLoginAndReadToken({
   url = UC_LOGIN_PAGE,
@@ -153,13 +205,26 @@ export async function openLoginAndReadToken({
     url,
   ]
 
-  const child = spawn(browserPath, args, { windowsHide: true, stdio: ["ignore", "ignore", "pipe"] })
+  const child = spawn(browserPath, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] })
+
+  const expression = `(() => {
+    const out = { title: document.title || "", href: location.href, ready: document.readyState, keys: [] };
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        const v = String(localStorage.getItem(k) || "");
+        if (/token/i.test(k) || v.length >= 32) out.keys.push([k, v]);
+      }
+    } catch (error) { out.error = String(error && error.message || error); }
+    return JSON.stringify(out);
+  })()`
 
   return new Promise((resolve, reject) => {
     let settled = false
-    let wsUrl = ""
+    let browserWs = ""
     let cdp = null
     const stderrChunks = []
+    let lastSeen = { keys: [], title: "", href: "" }
 
     const cleanup = () => {
       settled = true
@@ -188,62 +253,92 @@ export async function openLoginAndReadToken({
     }
 
     child.on("error", (error) => fail(new TodeskError(`浏览器启动失败：${error?.message || error}`, { status: 500 })))
-    child.stderr.on("data", (chunk) => {
+    // 主路径：profile 里的 DevToolsActivePort；兜底：stdout/stderr 里的 "DevTools listening on"
+    const capture = (chunk) => {
       stderrChunks.push(String(chunk))
-      const text = stderrChunks.join("")
-      if (!wsUrl) {
-        const parsed = parseDevToolsUrl(text)
-        if (parsed) wsUrl = parsed
-      }
-    })
+      if (!browserWs) browserWs = parseDevToolsUrl(stderrChunks.join(""))
+    }
+    child.stdout?.on("data", capture)
+    child.stderr?.on("data", capture)
+    const activePortTimer = setInterval(() => {
+      if (browserWs || settled) return
+      const fromFile = readDevToolsActivePort(profileDir)
+      if (fromFile) browserWs = fromFile
+    }, 200)
+    activePortTimer.unref?.()
+    const stopActivePortWatch = () => clearInterval(activePortTimer)
+    child.on("exit", stopActivePortWatch)
     child.on("exit", (code) => {
       if (settled) return
-      if (!wsUrl) fail(new TodeskError(`浏览器没起来（退出码 ${code ?? "?"}）。换 Chrome/Edge 再试，或改用其它登录方式。`, { status: 500 }))
+      if (!browserWs) fail(new TodeskError(`浏览器没起来（退出码 ${code ?? "?"}）。换 Chrome/Edge 再试，或改用其它登录方式。`, { status: 500 }))
     })
 
     const startedAt = Date.now()
+
     const poll = async () => {
       if (settled) return
-      if (!wsUrl) {
+
+      // 1) 等 DevTools 端口
+      if (!browserWs) {
         if (Date.now() - startedAt > 20000) {
           return fail(new TodeskError("浏览器调试端口 20 秒内没就绪。换 Chrome/Edge 再试。", { status: 500 }))
         }
-        return setTimeout(poll, 500)
+        return setTimeout(poll, 400)
       }
+
+      // 2) 找 page target 并连上（连 browser target 拿不到 Runtime.evaluate）
       if (!cdp) {
+        const pageWs = await findPageTarget(httpEndpointOf(browserWs))
+        if (!pageWs) {
+          if (Date.now() - startedAt > 25000) {
+            return fail(new TodeskError("浏览器里没找到页面 target（调试端口起来了但页面没加载）。重试一次，或改用其它登录方式。", { status: 500 }))
+          }
+          return setTimeout(poll, 500)
+        }
         try {
-          cdp = await connectCdp(wsUrl)
-          await cdp.send("Page.enable")
-          await cdp.send("Page.navigate", { url })
+          cdp = await connectCdp(pageWs)
         } catch (error) {
-          return fail(new TodeskError(`CDP 就绪失败：${error?.message || error}`, { status: 500 }))
+          return fail(new TodeskError(`CDP 连接失败：${error?.message || error}`, { status: 500 }))
         }
         return setTimeout(poll, 800)
       }
 
+      // 3) 轮询 localStorage
       try {
-        const expression = `JSON.stringify({t:localStorage.getItem("${tokenKey}")||"",r:localStorage.getItem("${refreshKey}")||""})`
         const result = await cdp.send("Runtime.evaluate", { expression, returnByValue: true })
         const value = result?.result?.value
         if (typeof value === "string") {
-          const parsed = JSON.parse(value)
-          if (parsed?.t) {
+          const snapshot = JSON.parse(value)
+          const entries = Array.isArray(snapshot?.keys) ? snapshot.keys : []
+          lastSeen = { keys: entries.map(([key]) => key), title: snapshot?.title || "", href: snapshot?.href || "" }
+
+          const exactToken = entries.find(([key]) => key === tokenKey)?.[1] || ""
+          const exactRefresh = entries.find(([key]) => key === refreshKey)?.[1] || ""
+          const looseToken =
+            entries.find(([key, val]) => /token/i.test(key) && String(val).length >= 20 && !/refresh/i.test(key))?.[1] || ""
+
+          const token = exactToken || looseToken
+          if (token) {
             cleanup()
-            return resolve({ token: parsed.t, refreshToken: parsed.r || "" })
+            return resolve({ token, refreshToken: exactRefresh, keys: lastSeen.keys })
           }
         }
       } catch {
-        // 页面在跳转/上下文切换，继续等
+        // 页面跳转 / 上下文切换时 evaluate 会失败，继续等
       }
 
       if (Date.now() - startedAt > timeoutMs) {
-        return fail(new TodeskError(
-          `等了 ${Math.round(timeoutMs / 1000)} 秒没等到登录态。确认已在打开的窗口里登录成功（手机号 / 微信扫码都行），再点一次登录。`,
-          { status: 504 },
-        ))
+        const seen = lastSeen.keys.length ? `窗口里 localStorage 现有键：${lastSeen.keys.join("、")}` : "窗口里 localStorage 还是空的"
+        return fail(
+          new TodeskError(
+            `等了 ${Math.round(timeoutMs / 1000)} 秒没读到登录态（${seen}）。确认已在这个窗口登录成功（页面应显示个人中心），再点一次登录。`,
+            { status: 504 },
+          ),
+        )
       }
       setTimeout(poll, pollMs)
     }
+
     poll()
   })
 }

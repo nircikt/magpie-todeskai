@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.1 — 2026-12-06
+
+修「微信扫码 / 浏览器登录 显示登录未完成」：浏览器登录链路有两个真 bug。
+
+- **端口发现**：Chrome 用 `--remote-debugging-port=0` 时不一定把 `DevTools listening on` 打到 stderr，改为读 profile 里的 `DevToolsActivePort`（第一行端口、第二行 browser ws 路径），stdout/stderr 解析只作兜底
+- **连错 target**：原来连的是 browser 级 ws，`Page.enable` / `Runtime.evaluate` 在 browser 域不存在，所以只能一路轮询到超时。改为经 `/json/list` 找 **page** target（优先 `uc.todeskai.com`）再连
+- 轮询改成扫所有含 `token` 的 localStorage 键（精确键 `ToDesk-Token` 优先），超时错误里带上「窗口里现有键」，方便判断是没登录还是键名变了
+- 新增 `tools/browser-probe.mjs`：无头 Chrome 实测「端口 → page target → evaluate → localStorage 读写」全链路（本机已跑通）
+- 测试：44 → 47（DevToolsActivePort 解析、http 端点换算、page target 选择）
+
 ## 0.3.0 — 2026-12-06
 
 登录方式从 3 条扩到 5 条：补上手机号 + 密码、微信扫码（浏览器）。
