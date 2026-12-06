@@ -201,8 +201,13 @@ void (async () => {
   blocks.push(section("积分消耗", [table(["场景", "规则"], COSTS)]))
 
   // 账号快照：插件把 usage 写进选项时这里会多一块；拿不到就整段不显示。
+  // ⚠ 同样加超时：provider 面板里 options.get() 的 postMessage 可能永不回，
+  //   裸 await 会把整个渲染卡在「读取中…」（实测的坑）。
   try {
-    const options = (await magpie?.options?.get?.()) || null
+    const optionsPromise = magpie?.options?.get?.()
+    const options = optionsPromise
+      ? (await Promise.race([optionsPromise.catch(() => null), new Promise((resolve) => setTimeout(() => resolve(null), 600))])) || null
+      : null
     const snapshot = options?.usageSnapshot || options?.todeskSnapshot || null
     if (snapshot && typeof snapshot === "object") {
       const lines = []
@@ -231,6 +236,6 @@ void (async () => {
 </script>
 </head>
 <body>
-  <div id="root" class="tk"><p class="muted">读取中…</p></div>
+  <div id="root" class="tk"><p class="muted">加载中（若长时间不动请关闭重开此面板）…</p></div>
 </body>
 </html>
