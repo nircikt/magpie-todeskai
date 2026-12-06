@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.7.0 — 2026-12-06
+
+用 magpie 官方 hook 做真正的原生按钮：设置里的「每日自动签到」开关 + 用量卡上的「自动任务领积分」按钮。
+
+- 加 `auth.checkin(getAuth)` hook：magpie 设置 → 用量 → 插件 tab 自动出现「ToDesk AI · 每日自动签到」开关 + 立即签到按钮；北京时间每天自动跑一次，返回 claimed/done/failed；先签到再领每日积分
+- 加 `auth.usage` 的 `actions`（当 magpie 支持 `cardActions`）+ `auth.action(getAuth, provider, {id,signal})`：用量卡上出现「自动任务领积分」按钮，点击跑完整自动化，回显「本次 +N 积分（before→after）」
+- 旧的「复制命令」卡片保留作 CLI 备选
+- 新增 5 个 hook 测试，共 64 个全绿
+
+## 0.6.1 — 2026-12-06
+
+面板里的「入口」改为可点的「一键复制命令」按钮。
+
+- magpie 面板是沙箱 iframe（`connect-src 'none'`、不能调 API、不能执行 Node），原来的命令只是文字，点了没反应
+- 改为三张卡片：自动签到 / 自动化任务 / 查看进度，每张带「复制命令」按钮，粘贴到终端即可运行
+- 说明：magpie 的 provider 面板 bridge 只有 `options.get/set`、`read`、`theme`、`onAction`，没有执行插件代码的能力；妙招是用沙箱允许的 `navigator.clipboard` 复制命令
+
 ## 0.6.0 — 2026-12-06
 
 积分自动化两个入口 + 剩余任务逐项实测分类。

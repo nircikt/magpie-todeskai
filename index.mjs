@@ -19,6 +19,7 @@ import { CODES, errorResponse, jsonError, notImplemented, signInRequired } from 
 import { fallbackModels, fromAvailableModels, modelListOf } from "./src/models.mjs"
 import { accountLoginToAiApi, parsePastedLogin, resolveLoginState } from "./src/session.mjs"
 import { readUsage } from "./src/usage.mjs"
+import { autoRunAll } from "./src/automation.mjs"
 
 const PROVIDER_SDK = "@ai-sdk/openai-compatible"
 
@@ -108,8 +109,9 @@ async function completeLogin(found, note = "") {
   return successFromResolved(resolved, note)
 }
 
-export const TodeskPlugin = async (_context = {}, pluginOptions) => {
+export const TodeskPlugin = async (context = {}, pluginOptions) => {
   const settings = optionsOf(pluginOptions)
+  const magpieBridge = context?.magpie
 
   return {
     async config(providerConfig) {
@@ -471,9 +473,81 @@ export const TodeskPlugin = async (_context = {}, pluginOptions) => {
         }
         try {
           const user = await fetchUser({ token: credentialState.credential.token })
-          return await readUsage({ token: credentialState.credential.token, user })
+          const result = await readUsage({ token: credentialState.credential.token, user })
+          // magpie 会把这些按钮显示在用量卡上（Usage 页 / 托盘 / TUI / magpie quota action）
+          result.actions = magpieBridge?.cardActions
+            ? [
+                {
+                  id: "auto-tasks",
+                  label: "自动任务领积分",
+                  confirm: "会上传图片/PDF、跑满剩余对话并领取可领任务，约 1-2 分钟，期间会消耗少量积分。继续吗？",
+                },
+              ]
+            : undefined
+          return result
         } catch (errorObject) {
           return { error: String(errorObject?.message || errorObject), signIn: "expired" }
+        }
+      },
+
+      // ⚠ magpie 官方签到 hook：加上它，设置 → 用量 → 插件 tab 会自动出现
+      //   「ToDesk AI · 每日自动签到」开关 + 「立即签到」按钮（就是内置签到那种 UI）。
+      //   magpie 每个北京时间日自动调一次；返回 claimed/done/failed 等 outcome。
+      async checkin(getAuth) {
+        const credentialState = credentialOf(await getAuth())
+        if (!credentialState.ok) {
+          return { outcome: "failed", message: "令牌不可用，请重新登录" }
+        }
+        const token = credentialState.credential.token
+        try {
+          // 先签到（7 日签到）；今天已签会返回 400「今日已领取」
+          try {
+            const signin = await claimSignIn({ token })
+            const data = signin?.data || signin || {}
+            if (data?.success !== false && !/今日已领|already/i.test(String(data?.error || ""))) {
+              return {
+                outcome: "claimed",
+                credit: Number(data?.points || 100),
+                streak: Number(data?.day || 0) || undefined,
+                message: "每日签到成功",
+              }
+            }
+          } catch {
+            // 签到接口报「今日已领」就落到每日积分
+          }
+          // 再领每日积分（当日有效）
+          try {
+            await claimDaily({ token })
+            return { outcome: "claimed", message: "每日积分已领（当日有效）" }
+          } catch (dailyError) {
+            return { outcome: "done", message: "今日已签到并领取积分" }
+          }
+        } catch (error) {
+          return { outcome: "failed", message: String(error?.message || error) }
+        }
+      },
+
+      // magpie 用量卡上的「自动任务领积分」按钮：点击后跑完整自动化并把加分回显。
+      async action(getAuth, provider, { id, signal } = {}) {
+        if (id !== "auto-tasks") return { message: `未知操作：${id || "(空)"}` }
+        const credentialState = credentialOf(await getAuth())
+        if (!credentialState.ok) {
+          return { message: "令牌不可用，请重新登录 ToDesk AI" }
+        }
+        try {
+          const report = await autoRunAll({ token: credentialState.credential.token, signal })
+          const gained = Number(report.after || 0) - Number(report.before || 0)
+          const remainingText = report.remainingTasks?.length
+            ? `；还剩 ${report.remainingTasks.length} 项需真人/设备`
+            : ""
+          return {
+            message:
+              gained > 0
+                ? `本次 +${gained} 积分（${report.before}→${report.after}）${remainingText}`
+                : `没有新增积分（当前 ${report.after}/2600）${remainingText}`,
+          }
+        } catch (error) {
+          return { message: `自动任务失败：${String(error?.message || error)}` }
         }
       },
     },

@@ -10,7 +10,16 @@ magpie plugin login todeskai        # 粘一条访问令牌
 
 ![面板](docs/panel.png)
 
-## 积分自动化 · 两个入口
+## 原生按钮（推荐）
+
+插件接了 magpie 官方的两个 hook，按钮直接出现在 magpie 自己的界面里——不需要面板、不需要敲命令：
+
+1. **每日自动签到开关**：**设置 → 用量 → 插件** 里会出现「**ToDesk AI · 每日自动签到**」开关和「立即签到」按钮，样子和你截图里天翼 AI 那条一样。打开后 magpie 按北京时间每天自动签到 + 领每日积分。
+2. **自动任务领积分按钮**：ToDesk AI 的**用量卡**上会出现「**自动任务领积分**」按钮（Usage 页 / 托盘面板 / TUI / `magpie quota action todeskai auto-tasks` 都能点）。点一下会跑上传图片/PDF、对话累积、领所有可领任务，完成后卡片上直接显示「**本次 +N 积分（1550→2600）**」，还会提示剩余需真人的任务数。
+
+两个按钮都跑在账号自己的 scope 里，token 自动刷新也会正确保存。
+
+## 积分自动化 · CLI 入口（备选）
 
 ```bash
 cd "D:\DSH NEXT\Harness\workspace\default-workspace\magpie-todeskai"
