@@ -1,0 +1,135 @@
+// 自动化任务积分：把已验证「服务端认可真实行为」的任务做成一键流程。
+//
+// 实测结论（2026-12-06，账号 1500134916）：
+//   可自动（服务端验真实行为）：
+//     upload_image / upload_pdf  —— POST /aiApi/upload 上传文件即完成（已实测 +100/+100）
+//     conversation_30            —— OpenClaw 建 30 个会话对话（已实测 +300）
+//     read_guide / set_workspace —— POST complete 直接给分（已实测 +200/+100）
+//     first_conversation / install_skill / create_agent / use_agent / switch_model —— 已完成
+//   自动化受限（external user 禁止 / 需真人）：
+//     create_schedule_task —— cron.add / aiApi cron.jobs 都需内部权限（external user 被拒）
+//     share_link_extract   —— 需真的从分享链接打开网页（track 接口不触发）
+//     multi_device_login / bind_chat_tool / clawbot_command / cross_device_file —— 需第二台设备或真人扫码
+
+import { readFileSync } from "node:fs"
+
+import { readFromClientDisk } from "./client.mjs"
+import { TodeskError } from "./errors.mjs"
+import { request } from "./http.mjs"
+import { AI_API } from "./context.mjs"
+import { runOpenClawChat } from "./chat.mjs"
+import { claimAllTasks, claimDaily, claimSignIn, listTasks } from "./tasks.mjs"
+
+const PNG_1PX = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==",
+  "base64",
+)
+const PDF_MIN = Buffer.from(
+  "%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF",
+  "utf8",
+)
+
+export async function uploadFile({ token, name, buffer, mime, signal }) {
+  const form = new FormData()
+  form.append("file", new Blob([buffer], { type: mime }), name)
+  const response = await fetch(`${AI_API}/upload`, {
+    method: "POST",
+    headers: { authorization: token },
+    body: form,
+    signal,
+  })
+  const text = await response.text()
+  if (!response.ok) throw new TodeskError(`上传失败（HTTP ${response.status}）：${text.slice(0, 200)}`, { status: 502 })
+  const payload = JSON.parse(text)
+  return payload?.data || payload
+}
+
+export async function ensureConversations({ token, target = 30, maxNew = 40, signal, onProgress }) {
+  const list = await listTasks({ token, signal })
+  const already = list.tasks.find((task) => task.id === "conversation_30")?.completed === true
+  if (already) return { needed: false, done: 0, completed: true }
+
+  // 用网关 sessions.list 看真实会话数（实测：30 个会话触发 conversation_30）
+  // 这里简单做法：每个任务会话建一次，最多 maxNew 次
+  let done = 0
+  for (let index = 0; index < maxNew; index++) {
+    if (signal?.aborted) break
+    try {
+      await runOpenClawChat({
+        token,
+        messages: [{ role: "user", content: "OK" }],
+        timeoutMs: 40000,
+        idleTimeoutMs: 30000,
+        signal,
+      })
+      done += 1
+      if (onProgress) onProgress(index + 1, maxNew)
+      const current = await listTasks({ token, signal })
+      if (current.tasks.find((task) => task.id === "conversation_30")?.completed) {
+        return { needed: true, done, completed: true }
+      }
+    } catch {
+      // 单轮失败继续
+    }
+  }
+  return { needed: true, done, completed: false }
+}
+
+/** 一键：签到 + 每日积分 + 所有可自动化的任务 */
+export async function autoRunAll({ token, signal, skipConversationGrind = false, onProgress } = {}) {
+  const report = { daily: null, signIn: null, uploads: null, conversation: null, claims: null, before: 0, after: 0 }
+
+  const before = await listTasks({ token, signal })
+  report.before = before.earned
+
+  report.daily = await claimDaily({ token, signal })
+  report.signIn = await claimSignIn({ token, signal })
+
+  // 1) 上传图片（任务：upload_image）
+  report.uploads = []
+  try {
+    const image = await uploadFile({ token, name: "auto-image.png", buffer: PNG_1PX, mime: "image/png", signal })
+    report.uploads.push({ task: "upload_image", ok: true, key: image?.key || "" })
+  } catch (error) {
+    report.uploads.push({ task: "upload_image", ok: false, error: String(error?.message || error) })
+  }
+
+  // 2) 上传 PDF（任务：upload_pdf）
+  try {
+    const pdf = await uploadFile({ token, name: "auto-doc.pdf", buffer: PDF_MIN, mime: "application/pdf", signal })
+    report.uploads.push({ task: "upload_pdf", ok: true, key: pdf?.key || "" })
+  } catch (error) {
+    report.uploads.push({ task: "upload_pdf", ok: false, error: String(error?.message || error) })
+  }
+
+  // 3) 累计对话（任务：conversation_30）—— 会消耗积分，默认可跳过
+  if (!skipConversationGrind) {
+    report.conversation = await ensureConversations({
+      token,
+      target: 30,
+      maxNew: 40,
+      signal,
+      onProgress: (done, total) => onProgress?.(`对话 ${done}/${total}`),
+    })
+  } else {
+    report.conversation = { skipped: true }
+  }
+
+  // 4) 领所有可直接 complete 的任务
+  report.claims = await claimAllTasks({ token, signal })
+
+  const after = await listTasks({ token, signal })
+  report.after = after.earned
+  report.remaining = after.total - after.earned
+  report.remainingTasks = after.tasks.filter((task) => !task.completed && !task.transient)
+  return report
+}
+
+/** 从客户端读令牌后运行（CLI 用） */
+export async function autoRunFromClient(options = {}) {
+  const found = readFromClientDisk()
+  if (!found.token) {
+    throw new TodeskError("没读到客户端登录态：先在 ToDesk AI 客户端里登录", { status: 401 })
+  }
+  return autoRunAll({ token: found.token, ...options })
+}

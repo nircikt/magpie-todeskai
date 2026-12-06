@@ -10,18 +10,34 @@ magpie plugin login todeskai        # 粘一条访问令牌
 
 ![面板](docs/panel.png)
 
-## 一键领新手任务积分
-
-ToDesk AI 客户端里有「新手任务，领奖励」（共 2600 积分）。插件实测发现 `POST /aiApi/user/tasks/{task_id}/complete` 会直接发积分，做了个工具：
+## 积分自动化 · 两个入口
 
 ```bash
 cd "D:\DSH NEXT\Harness\workspace\default-workspace\magpie-todeskai"
-node tools/claim-tasks.mjs --list     # 列出任务与进度
-node tools/claim-tasks.mjs            # 领每日积分 + 所有可领任务
-node tools/claim-tasks.mjs --daily    # 只领每日积分 + 签到
+
+# ① 自动签到（每日积分 + 签到）
+node tools/auto-points.mjs --signin
+
+# ② 自动化任务（上传图片/PDF → 对话累积 → 领所有可领任务）
+node tools/auto-points.mjs                 # 全跑（含 30 次对话，约 1-2 分钟）
+node tools/auto-points.mjs --no-grind      # 跳过对话累积，只做上传+直接领
+
+# 查看进度
+node tools/claim-tasks.mjs --list
 ```
 
-工具会自动从已登录的客户端读令牌（和「从本机客户端导入」同一条路）。`read_guide`/`set_workspace` 这类纯上报任务能直接领到积分；需要真实行为的（上传图片/PDF、绑定微信、定时任务、跨设备）服务端返回 `points_granted:0`，工具会如实显示「已领过/0」，不会虚报。
+**实测能自动完成的**（2600 分里已验证到账 1550）：
+- `read_guide +200`、`set_workspace +100` — complete 接口直接给分
+- `upload_image +100`、`upload_pdf +100` — `POST /aiApi/upload` 上传文件即触发
+- `conversation_30 +300` — 建满 30 个会话对话（每次约 4 秒，会消耗少量积分）
+- `first_conversation / install_skill / create_agent / use_agent / switch_model` — 客户端里真做过就自动完成
+
+**无法自动化的**（6 项共 1050 分）：
+- `create_schedule_task +200` — 定时任务 API 需内部权限，external user 被网关拒（`method not allowed for external user: cron.add`）
+- `share_link_extract +150` — 需真从分享链接打开网页，track 打点不触发
+- `multi_device_login +150`、`bind_chat_tool +150`、`clawbot_command +200`、`cross_device_file +200` — 需第二台设备或真人扫码
+
+工具自动读客户端令牌，把能自动的都跑完，剩余的在输出里列出原因，不虚报。
 
 ## 它做了什么
 
@@ -98,7 +114,7 @@ JSON.stringify({token:localStorage.getItem('ToDesk-Token-AI'),refresh_token:loca
 - 消耗：AI 对话按输入+输出文字量折算；联网搜索 **1 积分/次**；AI 创作按作品数。
 - 会员 49.9 / 99.9 / 399 元每月 → 7000 / 15000 / 40000 积分；积分包 3000–40000 分五档，1 年有效。
 
-**插件不帮你刷积分**：`/aiApi/user/scores/claim`、`/user/signin/claim` 这些接口写在 `src/api.mjs` 里是因为它们是官网活动的真实入口，但插件不会替你定时去领——要自动领就自己排一个 cron 调它们。
+每日积分/签到、新手任务的自动化见上面「积分自动化 · 两个入口」。
 
 ## 边界（很重要）
 

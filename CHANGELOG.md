@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.6.0 — 2026-12-06
+
+积分自动化两个入口 + 剩余任务逐项实测分类。
+
+- 新增 `tools/auto-points.mjs` 两个入口：`--signin`（每日积分 + 签到）、默认全跑（上传图片/PDF → 对话累积 30 → 领所有可领任务），`--no-grind` 跳过耗时对话
+- 新增 `src/automation.mjs`：`uploadFile` / `ensureConversations` / `autoRunAll`，自动读客户端令牌
+- 面板加两个入口的命令卡片 + 能力边界说明
+- 剩余 6 个任务逐项实测：
+  - `create_schedule_task` — cron.add 被网关拒（external user），aiApi cron.jobs schema 复杂且需内部权限 → 无法自动
+  - `share_link_extract` — homepage/track 打点不触发，需真从分享链接打开 → 无法自动
+  - `multi_device_login` / `bind_chat_tool` / `clawbot_command` / `cross_device_file` — 需第二台设备或真人扫码 → 无法自动
+  - `upload_image` / `upload_pdf` / `conversation_30` — 上传文件 / 30 会话已实测自动完成（+500）
+- 用户任务进度实测从 1050 → 1550 / 2600
+
 ## 0.5.0 — 2026-12-06
 
 修「模型都用不了」+ 微信扫码登录改走客户端 + 实测对话成功。
