@@ -1,0 +1,95 @@
+# magpie-todeskai
+
+把 **ToDesk AI**（[todeskai.com](https://www.todeskai.com/)）接进 magpie / opencode 的供应商插件：一个账号令牌，7 个内置模型就能在任意 OpenAI 兼容客户端里用；同时把官网的积分、会员、拼团、邀请和功能清单做成一块面板。
+
+```bash
+magpie plugin add github:nircikt/magpie-todeskai
+magpie provider on todeskai
+magpie plugin login todeskai        # 粘一条访问令牌
+```
+
+## 它做了什么
+
+| 能力 | 实现 |
+|---|---|
+| 对话 | 经 `wss://ai.todeskai.com/api/openclaw`（OpenClaw 网关）转发，SSE 流式输出，`reasoning` 也单独透出 |
+| 模型目录 | 在线 `/aiApi/models/available`，认不出就回落官网 7 个内置模型（见下） |
+| 用量 | `/aiApi/user/balance/summary` + `/users/me/quota` → 积分 / 额度窗口 |
+| 面板 | 内置模型、功能清单、活动规则、会员与积分包价格、积分消耗，全部来自官网抓取 |
+| 无 key 也能装 | 没登录时模型列表用静态表，对话返回明确的「先登录」错误，不会静默失败 |
+
+内置模型（官网 `/guide/models`）：
+
+| ID | 适合 |
+|---|---|
+| `glm-5v-turbo-32` | 深度思考与代码编排 |
+| `qwen-3.5-plus` | 复杂代码与终端执行 |
+| `kimi-k2.5` | 长文本与深度研报 |
+| `doubao-2.0-pro` | 视觉推理与多模态 |
+| `minimax-m2.7` | 记忆检索与日常办公 |
+| `doubao-2.0-lite` | 日常助理与高性价比 |
+| `step-3.5-flash` | 高速低成本底座 |
+
+## 取令牌
+
+三条路，任选一条（令牌是同一串，粘哪条都行）：
+
+1. **客户端 localStorage**：装 ToDesk AI 客户端并登录 → 在客户端窗口按 `F12`（或 `Ctrl+Shift+I`）→ Console 里执行
+   ```js
+   Object.entries(localStorage).filter(([, v]) => typeof v === "string" && v.length > 30)
+   ```
+   找名字里带 token 的那条，复制值。
+2. **网络面板**：DevTools → Network → 过滤 `aiApi` → 点任意一条请求 → 复制 Request Headers 里的 `authorization` 整行（插件会自动剥掉 `Bearer`）。
+3. **JSON 片段**：客户端会把 `{token, refresh_token}` 一起存，整段粘进来也认。
+
+> 令牌等同账号，别贴到公开地方。插件只把它用在你自己的请求头里，不落盘、不外发。
+
+## 选项
+
+`magpie plugin options todeskai` 可改：
+
+```json
+{ "chatMode": "openclaw", "requestTimeoutMs": 180000, "idleTimeoutMs": 90000 }
+```
+
+- `chatMode: "off"` —— 只保留模型列表和用量，对话一律 503（用来在只想看额度时关掉转发）。
+- `requestTimeoutMs` —— 单轮总超时；ToDesk AI 是 agent，跑 Computer Use 的任务本来就慢，别调太小。
+- `idleTimeoutMs` —— 上游静默多久算死。
+
+## 积分与成本（官网口径）
+
+- 新用户：注册 1000 + 新手任务 4000 = **5000 积分**，30 天有效。
+- 每日登客户端主动领 **200 积分**，当日有效，不领不发。
+- 消耗：AI 对话按输入+输出文字量折算；联网搜索 **1 积分/次**；AI 创作按作品数。
+- 会员 49.9 / 99.9 / 399 元每月 → 7000 / 15000 / 40000 积分；积分包 3000–40000 分五档，1 年有效。
+
+**插件不帮你刷积分**：`/aiApi/user/scores/claim`、`/user/signin/claim` 这些接口写在 `src/api.mjs` 里是因为它们是官网活动的真实入口，但插件不会替你定时去领——要自动领就自己排一个 cron 调它们。
+
+## 边界（很重要）
+
+- 这是**网页端/客户端的反向代理**，不是官方 API。官方没提供 OpenAI 兼容接口，网关协议和字段都可能随版本变；变了会明确报错（`/docs/protocol.md` 里有每条结论的取证方式，改版时按图索骥）。
+- 会话是 agent 会话：一次请求会在 ToDesk 侧建一条会话，多轮历史被压成一段提示词塞进去。长对话会更费积分——这也是官网自己建议「别在一个会话里干完所有事」的原因。
+- `chat.send` 的真实参数形状没能在无账号环境下验证；插件按 OpenClaw 协议文档写了 4 种形状并自动回退，命中哪种都能跑通。
+
+## 目录
+
+```
+index.mjs            装配：config / auth.methods / loader / usage / provider.models
+src/context.mjs      常量、内置模型表、官网功能与活动数据
+src/http.mjs         请求封装（裸 token、{code,data} 拆包）
+src/api.mjs          aiApi + uc 站接口
+src/chat.mjs         OpenClaw 网关客户端（握手 → 建会话 → 订阅 → chat.send → 增量）
+src/models.mjs       目录映射与兜底
+src/usage.mjs        积分/额度窗口
+panel/overview.html  功能与活动面板
+docs/protocol.md     接口摸底与验证状态
+tests/               27 个单测（含假网关，全离线）
+```
+
+```bash
+node --test     # 27 passed
+```
+
+## 许可
+
+MIT

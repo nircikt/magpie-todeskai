@@ -1,0 +1,99 @@
+# ToDesk AI 接口摸底（2026-12-06）
+
+这份文档记录插件每个地址是**从哪来的**，方便以后网站改版时按图索骥。所有结论都附了可复核的取证方式。
+
+## 1. 三个站点分工
+
+| 域 | 用途 | 证据 |
+|---|---|---|
+| `www.todeskai.com` | 官网 / 落地页 / 使用指南 | 静态 HTML（`/guide/*` 全部为服务端渲染页面） |
+| `uc.todeskai.com` | 个人中心（登录、订单、积分、拼团、团队） | Vue 2 SPA，`/js/app.34028c69.js` |
+| `ai.todeskai.com` | AI 客户端 webview（`/client-ai/chatbox`）与 AI API | Vite SPA + `wss://ai.todeskai.com/api/openclaw` |
+
+`uc.todeskai.com` 的接口前缀是 `/api/*`，鉴权头是裸 token：`Authorization: <token>`（`app.js` 的 axios 拦截器：`e.headers.Authorization = t`）。
+
+## 2. ai.todeskai.com/aiApi 接口表
+
+来源：`https://ai.todeskai.com/client-ai/assets/chunk-api-mdqASB1f.js`（函数体里的 `url:` 字面量，逐个抄下来的）。
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| GET | `/aiApi/user/get` | 当前用户 |
+| GET | `/aiApi/users/me/quota` | 额度 |
+| GET | `/aiApi/user/balance/summary` | 积分汇总 |
+| GET | `/aiApi/user/balance/history` | 积分流水（`category=activity\|charge`） |
+| GET | `/aiApi/user/tokenusage` | token 用量 |
+| POST | `/aiApi/user/scores/claim` | 领每日积分 |
+| POST | `/aiApi/user/signin/claim` | 签到 |
+| GET | `/aiApi/user/tasks` | 新手任务列表 |
+| POST | `/aiApi/user/tasks/{id}/complete` | 完成任务领积分 |
+| POST | `/aiApi/user/refresh_token/update` | `{oldAccessToken, oldRefreshToken}` 换新 token |
+| POST | `/aiApi/user/refresh_token/ack` | 刷新确认 |
+| GET | `/aiApi/models/available` | 可用模型 |
+| GET | `/aiApi/models/providers` | 模型厂商 |
+| GET/POST/PUT/DELETE | `/aiApi/models/custom[/{id}]` | 自定义模型 |
+| POST | `/aiApi/models/test` | 测试自定义模型连通性（120s 超时） |
+| GET | `/aiApi/skills` | Skill 市场 |
+| POST | `/aiApi/skills/{id}/install` | 安装 Skill |
+| POST | `/aiApi/skills/upload` | 上传 Skill 包（multipart） |
+| GET/POST | `/aiApi/openclaw/profile` | 智能体人设 |
+| GET/POST | `/aiApi/openclaw/setting` | OpenClaw 设置 |
+| POST | `/aiApi/openclaw/agent[/{id}]` | 智能体增删 |
+| GET/POST | `/aiApi/openclaw/cron/jobs` | 定时任务（`{sort:"createdAtMs"}`） |
+| POST | `/aiApi/openclaw/cron/jobs/{id}/run` | 立即运行 |
+| POST | `/aiApi/openclaw/device/abort-runs` | 中断设备上的任务 |
+| GET | `/aiApi/bot-channel/list` | IM 渠道（微信/企微/飞书） |
+| GET | `/aiApi/bot-channel/user/{id}/qrcode` | 绑定二维码 |
+| GET | `/aiApi/experts` | 专家 |
+| GET | `/aiApi/agent-cases/homepage` | 案例首页 |
+| POST | `/aiApi/upload` | 上传（`{key, file_id, filename, …}`） |
+| GET | `/api/download/...` | 文件下载（要 `Bearer <token>`） |
+
+响应约定（同一文件的拦截器）：
+
+```js
+// 成功判定：200 === 或 0 ===
+// 401 / 200007 → 登出；200006 → 自动 refresh_token 后重放
+// 默认返回 payload.data
+```
+
+## 3. 对话：OpenClaw 网关
+
+证据链：
+
+1. web 端 SDK 初始化（`chunk-others-BDTmyorM.js`）：
+   ```js
+   i = `wss://${location.host}/api/openclaw`
+   r = { gateway: { url: i, deviceId: e, clientName: "webchat-ui",
+                    clientVersion: Cs, platform: "web", mode: "webchat",
+                    feature: { enableOperatorConfirmation: true, enableAskUser: true } } }
+   ```
+   token 由 `getToken()` 注入。
+2. 桌面端（`ToDeskAI_Desktop.exe`，Tauri）字符串里同时有
+   `wss://ai.todeskai.com/api/openclaw`、`https://aiagent-beta.todesk.com/api/openclaw`、
+   `http://127.0.0.1:8909/sse`（本地 agent）与 `https://ai.todeskai.com/client-ai/chatbox?client=toclaw`。
+3. 本地 `zagent.exe` 里含 `https://docs.openclaw.ai`、`clawhub.com` 与 `AUDIT_API_BASE_URL=https://aiagent.todesk.com`，
+   说明它就是把 OpenClaw 运行时打进了安装包。
+
+帧格式按 OpenClaw 公开协议（`docs.openclaw.ai/gateway/protocol/transport`）：
+
+```
+req   { type:"req",  id, method, params }
+res   { type:"res",  id, ok, payload | error }
+event { type:"event", event, payload, seq? }
+```
+
+本插件的调用顺序：`connect`（带 `auth.token`）→ `sessions.create` → `sessions.messages.subscribe` → `chat.send` → 读 `chat` 事件的 `deltaText` 直到 `state:"final"`。`chat` 与 `agent` 两路文本只取一路，避免重复。
+
+## 4. 已验证 / 未验证
+
+| 项 | 状态 | 证据 |
+|---|---|---|
+| 站点结构、模型表、积分规则、套餐价格 | 已验证 | 官网 `HTML` + `/guide/*` 页面正文 |
+| `aiApi` 路由存在性 | 已验证 | 无 token GET 返回 `401`（`/v1/*` 是 `404`，说明 `/api` 前缀下有鉴权层） |
+| `uc.todeskai.com/api/*` 需要登录 | 已验证 | `/api/user/scores`、`/api/product/info`、`/api/groupbuy/products` 均 `401` |
+| 对话全链路（含真实模型输出） | 未验证 | 需要账号 token；插件按协议实现并带参数形状回退 |
+| `/aiApi/models/available` 的字段名 | 未验证 | 解析器对 `id/model/model_id/code/name` 多写法兼容 |
+| 积分数额字段名 | 未验证 | `balance/summary`、`me/quota` 均做多字段兼容，取不到就不显示 |
+
+想补齐最后几行：在客户端登录后抓一次 `wss://ai.todeskai.com/api/openclaw` 的帧，把 `chat.send` 的真实参数补进 `src/chat.mjs` 的 `variants` 首位即可。
