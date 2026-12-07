@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.2 — 2026-12-07
+
+最后一块「已退出登录」的根因：**`signIn: "kept"` 是单向棘轮**（magpie issue #6078）。
+
+- magpie 的 `notePluginLapse` 把 `"kept"` 当无条件空操作：账号一旦被标过 `lapsed`（哪怕一次瞬时 401），后续 200 的干净 usage 读取也**永远清不掉**，UI 一直显示「已退出登录」，而令牌其实一直是好的
+- 实测证据：`logins.json` 里 todeskai 的 `"lapsed":"API key …jaG0's ToDesk AI sign-in has expired — sign in again"` 卡着不动，同时 `/user/get` 200、余额 2952、`magpie quota refresh` 正常
+- 修法：`readUsage` **不再返回 `signIn`**（无 error 时 magpie 走 `u.Error == ""` 分支，会把 lapsed 清掉）
+- 测试 75/75、冒烟 11/11
+
 ## 0.9.1 — 2026-12-07
 
 修「插件显示已退出登录」（令牌其实是好的）：

@@ -78,7 +78,10 @@ export async function readUsage({ token, user, signal }) {
     plan: `ToDesk AI · ${String(plan)}`,
     user: label || undefined,
     renew: "manual",
-    signIn: "kept",
+    // ⚠ 不要返回 signIn: "kept"！magpie 的 notePluginLapse 把 "kept" 当无条件空操作，
+    //   一旦账号被标过 lapsed（哪怕是一次瞬时 401），之后 200 的干净读取也永远清不掉，
+    //   UI 就一直显示「已退出登录」（magpie issue #6078）。
+    //   不返回 signIn + 无 error 时，magpie 走 `u.Error == ""` 分支把标记清掉。
     windows: windowsOf({ balance, quota }),
   }
 }

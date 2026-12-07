@@ -43,7 +43,7 @@ test("readUsage 在接口全挂时仍返回空窗口结构", async () => {
     const usage = await readUsage({ token: "abcdef0123456789abcdef", user: { nickname: "小粒" } })
     assert.equal(usage.user, "小粒")
     assert.deepEqual(usage.windows, [])
-    assert.equal(usage.signIn, "kept")
+    assert.equal(usage.signIn, undefined, "不能返回 kept：magpie 会因此永远清不掉 lapsed 标记")
   } finally {
     globalThis.fetch = originalFetch
   }
