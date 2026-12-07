@@ -10,7 +10,7 @@
 // ⚠ 入口只导出两个符号：TodeskPlugin 与 _internal。多一个函数 magpie 会当成第二个插件。
 
 import { AI_API, PROVIDER, PROVIDER_NAME, siteSnapshot } from "./src/context.mjs"
-import { exchangeAiApiToken, fetchAvailableModels, fetchUser, ucPasswordLogin } from "./src/api.mjs"
+import { exchangeAiApiToken, fetchAvailableModels, fetchUser, refreshAccessToken, ucPasswordLogin } from "./src/api.mjs"
 import { findBrowser, openLoginAndReadToken } from "./src/browser.mjs"
 import { clientLoginAvailable, findClientExecutable, importFromClient, waitForClientToken } from "./src/client.mjs"
 import { accountLabel, isExpired, maskToken, normalizeCredential } from "./src/credential.mjs"
@@ -36,6 +36,27 @@ function optionsOf(options) {
     idleTimeoutMs: numeric(raw.idleTimeoutMs, 90000),
     maxHistory: numeric(raw.maxHistory, 6),
   }
+}
+
+/** JWT 的 exp（秒）→ 毫秒时间戳；读不到就 0（magpie 视为不限期） */
+function tokenExpiryMs(token) {
+  try {
+    const payload = JSON.parse(Buffer.from(String(token).split(".")[1], "base64url").toString("utf8"))
+    const exp = Number(payload?.exp)
+    return Number.isFinite(exp) && exp > 0 ? exp * 1000 : 0
+  } catch {
+    return 0
+  }
+}
+
+/** 只有这些才算「令牌真的不能用了」；网络/5xx 不该把账号标成已退出 */
+function isAuthFailure(error) {
+  if (!error) return false
+  if (error.status === 401 || error.status === 403) return true
+  if (String(error.code || "") === "SESSION_EXPIRED") return true
+  const business = String(error.business || "")
+  if (business === "200007" || business === "200009") return true
+  return /令牌不被接受|认证令牌无效|SESSION_EXPIRED|token.*invalid|unauthori/i.test(String(error.message || ""))
 }
 
 function credentialOf(auth) {
@@ -90,6 +111,9 @@ function successFromResolved(resolved, via = "") {
   return {
     type: "success",
     key: resolved.token,
+    // ⚠ 必须给 magpie 一个 refresh 字段，它才会在 401 时调 auth.refresh 续期；
+    //   缺了它账号一过期就只能重新登录（marvis 插件的实测结论）。
+    ...(resolved.refreshToken ? { refresh: resolved.refreshToken } : {}),
     accountId: label,
     ...(resolved.user?.uid != null ? { uid: String(resolved.user.uid) } : {}),
     metadata: {
@@ -495,6 +519,65 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
         }
       },
 
+      // ⚠ magpie 的续期钩子：令牌过期/被拒时自动换新，避免「已退出登录」。
+      //   两条路：① 客户端磁盘里的令牌更新（客户端自己会续）→ 直接用；
+      //          ② 用 refresh_token 调 /aiApi/user/refresh_token/update。
+      //   返回对象是**合并**语义，只给新字段会覆盖 metadata（marvis 踩过）。
+      async refresh(auth) {
+        const meta = auth?.metadata ?? {}
+        const current = String(auth?.access || auth?.key || "")
+        const refreshToken = String(auth?.refresh || meta.refreshToken || "")
+
+        // ① 客户端磁盘优先：客户端一直开着的话，它那边的令牌才是最新的
+        try {
+          const disk = readFromClientDisk()
+          if (disk.token && disk.token !== current) {
+            const resolved = await resolveLoginState({ token: disk.token, refreshToken: disk.refreshToken })
+            if (resolved.ok) {
+              return {
+                access: resolved.token,
+                key: resolved.token,
+                ...(resolved.refreshToken ? { refresh: resolved.refreshToken } : {}),
+                expires: tokenExpiryMs(resolved.token),
+                metadata: {
+                  ...meta,
+                  state: "verified",
+                  ...(resolved.refreshToken ? { refreshToken: resolved.refreshToken } : {}),
+                  note: "（客户端令牌已更新，自动跟随）",
+                },
+              }
+            }
+          }
+        } catch {
+          // 读不到客户端就落到 refresh_token
+        }
+
+        // ② refresh_token 换新
+        if (!refreshToken) return {}
+        try {
+          const swapped = await refreshAccessToken({ accessToken: current, refreshToken })
+          const newToken = swapped?.access_token || swapped?.token || swapped?.accessToken || ""
+          const newRefresh = swapped?.refresh_token || swapped?.refreshToken || refreshToken
+          if (!newToken) return {}
+          const user = await fetchUser({ token: newToken })
+          return {
+            access: newToken,
+            key: newToken,
+            refresh: newRefresh,
+            expires: tokenExpiryMs(newToken),
+            accountId: accountLabel(user) || meta.label,
+            metadata: { ...meta, label: accountLabel(user) || meta.label, state: "verified", refreshToken: newRefresh },
+          }
+        } catch (error) {
+          // 200012 = 还没过期，不算失败
+          if (String(error?.business || "") === "200012") return {}
+          if (isAuthFailure(error)) {
+            throw Object.assign(new Error("ToDesk AI 登录态已失效，请重新登录"), { signIn: "expired" })
+          }
+          throw error
+        }
+      },
+
       async usage(getAuth) {
         const credentialState = credentialOf(await getAuth())
         if (!credentialState.ok) {
@@ -515,7 +598,14 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
           ]
           return result
         } catch (errorObject) {
-          return { error: String(errorObject?.message || errorObject), signIn: "expired" }
+          // ⚠ 只有「令牌真被拒」才算退出登录；网络抖动 / 5xx / 代理故障标 expired
+          //   会让 magpie 把好账号永久记成「已退出登录」（实测踩过：
+          //   一次瞬时失败后 UI 一直显示已退出，但令牌其实一直是好的）。
+          const authFailed = isAuthFailure(errorObject)
+          return {
+            error: String(errorObject?.message || errorObject),
+            ...(authFailed ? { signIn: "expired" } : {}),
+          }
         }
       },
 

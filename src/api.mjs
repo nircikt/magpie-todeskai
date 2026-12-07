@@ -55,6 +55,8 @@ export async function refreshAccessToken({ accessToken, refreshToken, signal }) 
   return request(AI_API, "/user/refresh_token/update", {
     method: "POST",
     body: { oldAccessToken: accessToken, oldRefreshToken: refreshToken },
+    // ⚠ 这个端点也要带当前 access token（实测缺了回「未提供认证令牌」401）
+    token: accessToken,
     signal,
     timeoutMs: 20000,
   })
