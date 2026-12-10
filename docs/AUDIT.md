@@ -253,3 +253,44 @@ magpie providers | Select-String ToDesk
 
 见 §八（`tool_call` 被宿主覆盖、`context_length` 补成 1M、`pricing` 兜底、`reasoning_levels` 假的）。
 新增一条：**没有任何图片/文件输入通道**——上游 `chat.send` 的 `message` 是单一字符串，这不是配置问题。
+
+> ⚠ 0.12.0 更新：§八 / §9.4 里「context_length / pricing / reasoning_levels 改不动」已被路径 A 推翻，见 §十。
+> 仍然改不动的只剩 `tool_call`（宿主适配器默认 `true`）与图片/文件通道。
+
+## 十、路径 A（0.12.0）：目录元数据覆盖的根因与脱开方法
+
+### 10.1 根因（2026-12-10 实测，推翻 §八 的「宿主兜底」说法）
+
+- 网关 `GET /v1/models` 的假值**按模型各不相同**，不是统一兜底：deepseek-v4.1-flash / kimi-k3.1-pro `context_length=1048576`，glm-5.3-flash / qwen3.8-flash / step-5-preview `1000000`，glm-5v-turbo `202752`，kimi-k2.7-code `262144`；pricing 也逐模型不同（`0.00000015` / `0.000000113` / …）。
+- 这些值与 `C:\Users\<user>\.cache\magpie\models.json`、`labs.json`（models.dev 目录缓存，键形如 `zhipuai/glm-5v-turbo`）一致；`providers-state.json` 里能看到合并产物：`merge:"tds-deepseek-v4-1-flash"`、`maker:"deepseek-color"`、`context:1048576`、`list:{input:0.15,…}`。
+- 插件缓存 `plugin-providers.json` 始终是诚实值（`context:0`、`image:false`）。⇒ 覆盖发生在**宿主目录出口**，按模型 id 的家族/后缀匹配内置目录，插件声明改不动它。
+
+### 10.2 脱开方法（实测三轮）
+
+| 暴露 id 形态 | 网关 context_length / pricing / reasoning_levels | 结论 |
+|---|---|---|
+| 裸上游 id（0.11.0） | 1048576 / 0.00000015 / [low,high,max] | 命中内置目录 |
+| `tds-` + 上游 id | 同上，一字不差 | **前缀不参与匹配键，无效** |
+| `tds-` + 单横线→双横线 | `null` / `null` / `[]`†，且 `reasoning:true`、`modalities.input:["text"]` | 脱开目录键，插件声明生效 |
+
+† 表中 null 是 PowerShell 投影；原始 JSON 实际**省略** context_length / pricing 字段，见 10.3。
+
+编码可无损还原：`upstreamIdOf()` 剥 `tds-` 后把 `--` 折回 `-`；`api.id` 保留上游真实 id；`chat.send.model` 与 `sessionKeyFor` 都用还原后的上游 id（`tests/chat.test.mjs` 有回归）。旧客户端直发上游 id 原样兼容。
+
+### 10.3 修复后实测（2026-12-10 23:57，`GET /v1/models`，Bearer lanKey）
+
+7 个 `todeskai/tds-*--*` 模型全部：省略 `context_length`、`max_input_tokens`、`pricing`，`reasoning_levels:[]`、`reasoning:true`、`modalities.input:["text"]`。前述表格的 null 是 PowerShell Select-Object 对缺失字段的投影，原始 JSON 实际省略字段。
+残留：`tool_call:true`（宿主 `toolcall: m.tool_call ?? true` 的适配器默认，插件声明 `false` 也压不住）；插件不转发 tools，上游 `chat.send` 拒收 tools，agent 侧别指望工具调用。
+
+### 10.4 门禁（0.12.0）
+
+```powershell
+& $node --test              # 105 通过 / 0 失败
+& $node scripts\check.mjs   # 86 通过 / 0 失败
+& $node tools\smoke.mjs     # 11/11 通过
+```
+
+### 10.5 客户端迁移
+
+模型名从 `todeskai/<上游id>` 换成 `todeskai/tds-<双横线编码>`（对照表见 README「模型与消耗倍率」）。
+换 id 后需重新选择暴露模型：`magpie provider models todeskai tds-deepseek--v4.1--flash …`（7 个），再 `magpie provider on todeskai`；旧选择列表里的裸 id 已不在目录中，会显示 0 of 7。

@@ -97,6 +97,7 @@ check("/models 的 OpenAI 列表形状", () => {
   const list = _internal.modelListOf(_internal.fallbackModels())
   assert.equal(list.length, 7)
   assert.equal(list[0].object, "model")
+  assert.ok(list.every((m) => m.id.startsWith("tds-")), "暴露 id 必须带 tds- 前缀")
 })
 
 if (process.argv.includes("--live")) {
@@ -108,7 +109,7 @@ if (process.argv.includes("--live")) {
       await _internal.runOpenClawChat({
         token,
         messages: [{ role: "user", content: "只回答两个字：收到" }],
-        model: "step-3.5-flash",
+        model: "tds-qwen3.8--flash",
         timeoutMs: 60000,
         idleTimeoutMs: 45000,
       })

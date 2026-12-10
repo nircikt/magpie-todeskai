@@ -16,6 +16,7 @@ import { readFileSync } from "node:fs"
 
 import { TodeskError } from "./errors.mjs"
 import { isCreditShortage } from "./http.mjs"
+import { upstreamIdOf } from "./models.mjs"
 
 let frameSeq = 0
 function nextId(prefix = "m") {
@@ -185,6 +186,8 @@ export async function runOpenClawChat({
   sessionId = "",
   maxHistory = 6,
 }) {
+  // 暴露 id（tds- 前缀，避开 magpie 内置目录）→ 上游真实 id；旧客户端直发上游 id 也原样接受
+  const upstreamModel = upstreamIdOf(model)
   const { system, turns } = flattenMessages(messages)
   if (!turns.length) {
     throw new TodeskError("请求里没有可发送的用户消息", { status: 400, code: "invalid_request_error" })
@@ -340,7 +343,7 @@ export async function runOpenClawChat({
       if (cached) {
         sessionKey = cached
       } else {
-        const created = await send("sessions.create", { key: sessionKeyFor(model, sessionId) })
+        const created = await send("sessions.create", { key: sessionKeyFor(upstreamModel, sessionId) })
         sessionKey = created?.sessionKey || created?.key || ""
         rememberSessionKey(sessionId, sessionKey)
       }
@@ -349,7 +352,7 @@ export async function runOpenClawChat({
         sessionKey,
         idempotencyKey: crypto.randomUUID(),
         message: prompt,
-        ...(model ? { model } : {}),
+        ...(upstreamModel ? { model: upstreamModel } : {}),
       })
       runStarted = true
       lastActivity = Date.now()

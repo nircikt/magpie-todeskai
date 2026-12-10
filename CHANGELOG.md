@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.12.0 — 2026-12-10
+
+路径 A：暴露模型 id 改为 `tds-` 前缀 + 双横线编码，脱开 magpie 内置 models.dev 目录的家族/后缀匹配，让 `/v1/models` 不再回假上下文档位 / 假价格 / 假思考档位（105 个测试、86 条契约断言、11 项冒烟全绿；0 上游付费调用）。
+
+### 背景（实测根因）
+
+- 0.11.0 已把插件声明改诚实（`context:0 / cost:0 / toolcall:false / image:false`），但网关 `GET /v1/models` 仍回假 `reasoning_levels`、`context_length` 1000000/1048576/202752/262144、假 pricing（如 deepseek-v4.1-flash `0.00000015`）。
+- 2026-12-10 取证：这些值按模型各不相同，与 `~/.cache/magpie/models.json` / `labs.json` 的 models.dev 条目一致；插件缓存 `plugin-providers.json` 里仍是诚实值；`providers-state.json` 里能看到合并结果（`merge` / `maker` / `context` / `list` 价格）。结论：宿主在目录出口按 id 套内置目录，改插件声明无效。
+- **只加 `tds-` 前缀无效**（实测仍回同一组假值）：宿主按家族/后缀匹配，前缀不参与键。把单横线打断成双横线（`tds-deepseek--v4.1--flash`）后实测脱开：7 个模型全部省略 `context_length` / `pricing`，`reasoning_levels:[]`、`reasoning:true`、`modalities.input:["text"]`。
+
+### 改动
+
+- `src/models.mjs`：新增 `EXPOSED_PREFIX="tds-"`、`exposedId()`（单横线→双横线）、`upstreamIdOf()`（剥前缀+双横线→单横线，无损可逆）；`fallbackModels()` / `fromAvailableModels()` 的暴露 id 一律编码后的 id，`api.id` 保留上游真实 id。
+- `src/chat.mjs`：`runOpenClawChat` 发上游前用 `upstreamIdOf()` 还原（`chat.send.model` 与 `sessionKeyFor` 都用上游 id）；旧客户端直发上游 id 原样兼容。
+- `index.mjs`：`_internal` 增加 `exposedId` / `upstreamIdOf` 供诊断。
+- 客户端模型名变为 `todeskai/tds-<双横线编码>`（如 `todeskai/tds-qwen3.8--flash`）；README 模型表同步给出「客户端 id ↔ 上游 id」对照。
+- 残留（宿主侧，插件改不动）：网关 `tool_call` 仍是适配器默认 `true`（`toolcall: m.tool_call ?? true`）；插件不转发 tools，上游 `chat.send` 也拒收 tools。
+
+### 测试
+
+- `tests/models.test.mjs`：编码 / `api.id` 映射 / 双向还原幂等 / 在线目录同规矩，新增 1 个用例并同步改写既有断言到编码 id。
+- `tests/chat.test.mjs`：新增「编码 id 发上游前还原」用例（`chat.send.model` 与 sessionKey 都是上游 id）。
+- `scripts/check.mjs`：新增编码 + `api.id` 契约断言（79 → 86）。
+- `tools/smoke.mjs`：`/models` 列表断言全带 `tds-`；live 探针改用 `tds-qwen3.8--flash`。
+
 ## 0.11.0 — 2026-12-10
 
 第二轮「全面自检」逐行排查 + 离线对抗测试后的修复（103 个测试、79 条契约断言、11 项冒烟全绿；受影响路径都有新增回归测试，全程 0 上游付费调用）。

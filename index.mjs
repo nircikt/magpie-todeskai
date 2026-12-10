@@ -18,7 +18,7 @@ import { accountLabel, isExpired, maskToken, normalizeCredential } from "./src/c
 import { runOpenClawChat, sessionKeyFor, textOfChatEvent } from "./src/chat.mjs"
 import { CODES, errorResponse, jsonError, notImplemented, signInRequired } from "./src/errors.mjs"
 import { configureHttp } from "./src/http.mjs"
-import { fallbackModels, fromAvailableModels, modelListOf } from "./src/models.mjs"
+import { exposedId, fallbackModels, fromAvailableModels, modelListOf, upstreamIdOf } from "./src/models.mjs"
 import { accountLoginToAiApi, parsePastedLogin, resolveLoginState } from "./src/session.mjs"
 import { findNonTextPart } from "./src/messages.mjs"
 import { flagOf, optionsOf } from "./src/options.mjs"
@@ -828,6 +828,8 @@ export const _internal = {
   fallbackModels,
   fromAvailableModels,
   modelListOf,
+  exposedId,
+  upstreamIdOf,
   readUsage,
   runOpenClawChat,
   textOfChatEvent,

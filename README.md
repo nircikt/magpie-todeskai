@@ -20,17 +20,19 @@ magpie plugin login todeskai        # 粘一条访问令牌
 
 ## 模型与消耗倍率
 
-模型目录来自账号级 `/aiApi/models/available`，拿不到才用静态兜底表。每个模型的 `description` 里带**消耗倍率**和智能分：
+模型目录来自账号级 `/aiApi/models/available`，拿不到才用静态兜底表。每个模型的 `description` 里带**消耗倍率**和智能分。
 
-| 模型 | 倍率 | 智能分 |
-|---|---|---|
-| `qwen3.8-flash` | ×0.46 | 40 |
-| `glm-5.3-flash` | ×0.68 | 42 |
-| `deepseek-v4.1-flash`（默认） | ×1 | 45 |
-| `step-5-preview` | ×1.91 | 44 |
-| `kimi-k2.7-code` | ×3.52 | 26 |
-| `glm-5v-turbo` | ×4.36 | 23 |
-| `kimi-k3.1-pro` | ×6.43 | 55 |
+⚠ **客户端用的模型 id 是 `tds-` 前缀 + 双横线编码**（0.12.0 起）：magpie 网关会按模型 id 的家族/后缀套内置 models.dev 目录，把 `context_length` / `pricing` / `reasoning_levels` 覆盖成目录值（实测**只加 `tds-` 前缀仍命中**）。把上游 id 的每个单横线写成双横线后脱开目录键，网关省略 `context_length` / `pricing`，并返回 `reasoning_levels:[]`（未知，而不是编造）。上游真实 id 保留在 `api.id`，对话时自动还原（双横线→单横线），旧客户端直发上游 id 也兼容。残留一项：网关 `tool_call` 仍是宿主适配器默认 `true`；插件不转发 tools（上游 `chat.send` 拒收），详见 [docs/AUDIT.md](docs/AUDIT.md)。
+
+| 客户端模型 id | 上游 id | 倍率 | 智能分 |
+|---|---|---|---|
+| `tds-qwen3.8--flash` | `qwen3.8-flash` | ×0.46 | 40 |
+| `tds-glm--5.3--flash` | `glm-5.3-flash` | ×0.68 | 42 |
+| `tds-deepseek--v4.1--flash`（默认） | `deepseek-v4.1-flash` | ×1 | 45 |
+| `tds-step--5--preview` | `step-5-preview` | ×1.91 | 44 |
+| `tds-kimi--k2.7--code` | `kimi-k2.7-code` | ×3.52 | 26 |
+| `tds-glm--5v--turbo` | `glm-5v-turbo` | ×4.36 | 23 |
+| `tds-kimi--k3.1--pro` | `kimi-k3.1-pro` | ×6.43 | 55 |
 
 同样一轮对话，选错模型能差 **14 倍**积分。
 
@@ -92,17 +94,17 @@ node tools/claim-tasks.mjs --list
 
 内置模型（`/aiApi/models/available` 实测存在，倍率 = 积分消耗倍率）：
 
-| ID | 倍率 | 适合 |
-|---|---|---|
-| `qwen3.8-flash` | ×0.46 | 通义 · 最省积分 |
-| `glm-5.3-flash` | ×0.68 | 智谱 · 均衡 |
-| `deepseek-v4.1-flash` | ×1.0 | 默认 · 通用对话 |
-| `step-5-preview` | ×1.91 | 阶跃 · 预览 |
-| `kimi-k2.7-code` | ×3.52 | 代码专用 |
-| `glm-5v-turbo` | ×4.36 | 视觉模型（本通道只转文字） |
-| `kimi-k3.1-pro` | ×6.43 | 长文本 · 深度推理 |
+| 客户端 ID | 上游 ID | 倍率 | 适合 |
+|---|---|---|---|
+| `tds-qwen3.8--flash` | `qwen3.8-flash` | ×0.46 | 通义 · 最省积分 |
+| `tds-glm--5.3--flash` | `glm-5.3-flash` | ×0.68 | 智谱 · 均衡 |
+| `tds-deepseek--v4.1--flash` | `deepseek-v4.1-flash` | ×1.0 | 默认 · 通用对话 |
+| `tds-step--5--preview` | `step-5-preview` | ×1.91 | 阶跃 · 预览 |
+| `tds-kimi--k2.7--code` | `kimi-k2.7-code` | ×3.52 | 代码专用 |
+| `tds-glm--5v--turbo` | `glm-5v-turbo` | ×4.36 | 视觉模型（本通道只转文字） |
+| `tds-kimi--k3.1--pro` | `kimi-k3.1-pro` | ×6.43 | 长文本 · 深度推理 |
 
-> 这 7 个是**唯一**上游还认的 id；官网 `/guide` 上那些 `glm-5v-turbo-32` / `doubao-2.0-pro` 已经调不通，只作为历史出现在文档里。
+> 上游只认右列 7 个 id；官网 `/guide` 上那些 `glm-5v-turbo-32` / `doubao-2.0-pro` 已经调不通，只作为历史出现在文档里。左列 `tds-` 前缀是暴露给 magpie / 客户端的 id（避开内置目录覆盖），发上游前自动剥掉。
 > 所有模型都声明 `tool_call: false` / `attachment: false`：上游 `chat.send` 的参数是严格 schema，多一个字段整条请求被拒，图片块也没有地方放。
 
 ## 登录方式（四条路，任选其一）

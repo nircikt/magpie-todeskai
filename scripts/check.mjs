@@ -47,6 +47,7 @@ const FIVE = ["text", "image", "audio", "video", "pdf"]
 for (const [id, model] of Object.entries(models)) {
   ok(!("apiId" in model), `${id}: 不含已被 0.1.5560 忽略的 apiId`)
   ok(model.api?.id, `${id}: api.id 已声明`)
+  ok(id.startsWith("tds-") && model.api.id === id.slice(4).replace(/--/g, "-"), `${id}: 暴露 id 带 tds- 前缀+双横线、api.id 是上游 id（避开 magpie 内置目录覆盖）`)
   ok(model.free === false, `${id}: free=false（消耗积分，不是免费额度）`)
   const inputKeys = FIVE.every((k) => typeof model.capabilities?.input?.[k] === "boolean")
   const outputKeys = FIVE.every((k) => typeof model.capabilities?.output?.[k] === "boolean")

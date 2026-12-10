@@ -6,10 +6,36 @@
 //     只写 {text:true} 会被当成「厂商未表态」回退 models.dev 投票 → 收不了图的模型被当能收图
 //   · free 的判据是「是否消耗订阅额度」，ToDesk AI 按积分扣费 → false
 //   · limit.context 上游没给，就不填（禁止凭印象编，填小了 agent 会提前压缩）
+//
+// ⚠ 暴露 id 编码（0.12.0，路径 A）：`tds-` 前缀 + 上游 id 的单横线写双横线。
+//   magpie 网关 /v1/models 会按模型 id 套内置 models.dev 目录——裸 id（deepseek-v4.1-flash 等）
+//   命中内置条目后，context_length / pricing / reasoning_levels 全被目录值覆盖，
+//   插件声明的诚实值（context:0 / cost:0）在目录出口失效（2026-12-10 实测）。
+//   实测只加 tds- 前缀仍命中（宿主按家族/后缀匹配），把横线打断成双横线才脱开目录键；
+//   双横线可无损还原，上游真实 id 保留在 api.id，对话链路用 upstreamIdOf() 还原。
 
 import { BUILTIN_MODELS, PROVIDER_NAME } from "./context.mjs"
 
 const SDK_PACKAGE = "@ai-sdk/openai-compatible"
+
+// 暴露给 magpie / 客户端的 id 前缀；上游 id 不带它。
+export const EXPOSED_PREFIX = "tds-"
+
+// 宿主目录按「家族/后缀」匹配 models.dev 条目（实测：加 tds- 前缀仍命中，反转/打断 id 才脱开）。
+// 所以暴露 id 把上游 id 的每个单横线写成双横线：后缀不再等于目录键，且可无损还原。
+const breakId = (id) => String(id).replace(/-/g, "--")
+const healId = (id) => String(id).replace(/--/g, "-")
+
+/** 上游 id → 暴露 id（避开 magpie 内置 models.dev 目录的家族/后缀匹配）。 */
+export function exposedId(upstreamId) {
+  return `${EXPOSED_PREFIX}${breakId(upstreamId)}`
+}
+
+/** 暴露 id → 上游 id；没带前缀的原样返回（兼容旧客户端直接发上游 id）。 */
+export function upstreamIdOf(modelId) {
+  const id = String(modelId ?? "")
+  return id.startsWith(EXPOSED_PREFIX) ? healId(id.slice(EXPOSED_PREFIX.length)) : id
+}
 
 const ALL_FALSE = Object.freeze({ text: false, image: false, audio: false, video: false, pdf: false })
 
@@ -57,13 +83,14 @@ export function modelEntry({ id, name, note, apiId, mult, score }) {
 export function fallbackModels() {
   const catalog = {}
   for (const builtin of BUILTIN_MODELS) {
-    catalog[builtin.id] = modelEntry({
-      id: builtin.id,
+    const id = exposedId(builtin.id)
+    catalog[id] = modelEntry({
+      id,
+      apiId: builtin.id,
       name: builtin.name,
       note: builtin.note,
       mult: builtin.mult,
       score: builtin.score,
-
     })
   }
   return catalog
@@ -102,8 +129,10 @@ function listOf(payload) {
 export function fromAvailableModels(payload) {
   const catalog = {}
   for (const item of listOf(payload)) {
-    const id = pickId(item)
-    if (!id || catalog[id]) continue
+    const upstream = pickId(item)
+    if (!upstream) continue
+    const id = exposedId(upstream)
+    if (catalog[id]) continue
     if (item?.enabled === false || item?.available === false || item?.selectable === false || item?.status === "disabled") continue
     const display = item?.display ?? item?.meta ?? {}
     const mult = typeof display?.consumptionMultiplier === "number" ? display.consumptionMultiplier : undefined
@@ -116,9 +145,9 @@ export function fromAvailableModels(payload) {
 
     catalog[id] = modelEntry({
       id,
-      name: pickName(item, id),
+      name: pickName(item, upstream),
       note,
-      apiId: id,
+      apiId: upstream,
       mult,
       score,
     })

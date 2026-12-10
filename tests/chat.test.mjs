@@ -140,6 +140,25 @@ test("v3 协议：connect(protocol 3) → sessions.create → chat.send(sessionK
   assert.equal(socket.closed, true)
 })
 
+test("⚠ 暴露 id（tds- 前缀）发上游前剥掉：chat.send 与 sessionKey 都用上游真实 id", async () => {
+  const socket = makeGateway({
+    chatEvents: [{ sessionKey: "agent:1:test", state: "final", message: { content: "好" } }],
+  })
+  await runOpenClawChat({
+    token: "tok_test",
+    messages: [{ role: "user", content: "hi" }],
+    model: "tds-kimi--k2.5",
+    openSocket: openWith(socket),
+    timeoutMs: 5000,
+    idleTimeoutMs: 2000,
+  })
+  const create = socket.frames[1]
+  assert.match(create.params.key, /kimi-k2\.5/)
+  assert.equal(/tds-/.test(create.params.key), false, "sessionKey 不该带暴露前缀")
+  const send = socket.frames[2]
+  assert.equal(send.params.model, "kimi-k2.5", "上游只认真实 id，tds- 前缀必须剥掉")
+})
+
 test("chat 流不出字时，agent 流兜底", async () => {
   const socket = makeGateway({})
   socket.replies.set("chat.send", (frame, self) => {
