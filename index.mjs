@@ -9,6 +9,7 @@
 //
 // ⚠ 入口只导出两个符号：TodeskPlugin 与 _internal。多一个函数 magpie 会当成第二个插件。
 
+import { readFileSync } from "node:fs"
 import { AI_API, PROVIDER, PROVIDER_NAME, siteSnapshot } from "./src/context.mjs"
 import { exchangeAiApiToken, fetchAvailableModels, fetchUser, refreshAccessToken, ucPasswordLogin } from "./src/api.mjs"
 import { findBrowser, openLoginAndReadToken } from "./src/browser.mjs"
@@ -24,6 +25,18 @@ import { autoRunAll } from "./src/automation.mjs"
 import { claimDaily, claimSignIn } from "./src/tasks.mjs"
 
 const PROVIDER_SDK = "@ai-sdk/openai-compatible"
+
+// 图标优先用 package.json 里的内联 SVG（离线也能显示），读不到才退回官网 favicon
+const PROVIDER_ICON = (() => {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"))
+    const icon = pkg?.magpie?.icon
+    if (typeof icon === "string" && icon.startsWith("data:image/")) return icon
+  } catch {
+    // 读不到就用远程图标
+  }
+  return "https://www.todeskai.com/favicon.svg"
+})()
 
 function optionsOf(options) {
   const raw = options && typeof options === "object" ? options : {}
@@ -156,7 +169,7 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
 
     auth: {
       provider: PROVIDER,
-      icon: "https://www.todeskai.com/favicon.svg",
+      icon: PROVIDER_ICON,
       maxConcurrency: 2,
       // 到期前 6 小时就交给宿主续期（auth.refresh 会先跟客户端磁盘、再走 refresh_token）
       refreshLead: 6 * 60 * 60 * 1000,
