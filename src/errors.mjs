@@ -9,11 +9,11 @@ export const CODES = Object.freeze({
   rateLimit: "rate_limit_error",
 })
 
-export function jsonError(status, message, code = CODES.upstream, type = "upstream_error") {
+export function jsonError(status, message, code = CODES.upstream, type = "upstream_error", extra = {}) {
   // 429 必须带 retry-after：不带的话调用方（opencode / 各 agent）只能瞎猜重试间隔，
   // 会把限流打成雪崩。60 秒是 ToDesk 侧限流窗口的保守值。
   const headers = { "cache-control": "no-store", ...(status === 429 ? { "retry-after": "60" } : {}) }
-  return Response.json({ error: { message: String(message ?? "未知错误"), type, code } }, { status, headers })
+  return Response.json({ error: { message: String(message ?? "未知错误"), type, code, ...extra } }, { status, headers })
 }
 
 export function signInRequired(message) {
@@ -53,10 +53,22 @@ function typeOfStatus(status) {
 export function errorResponse(errorObject) {
   if (errorObject instanceof TodeskError) {
     // retryable 以前在这里丢掉：上层只能靠状态码猜，遇到 5xx + retryable=false 会白重试
-    return jsonError(errorObject.status, errorObject.message, errorObject.code, typeOfStatus(errorObject.status))
+    return jsonError(
+      errorObject.status,
+      errorObject.message,
+      errorObject.code,
+      typeOfStatus(errorObject.status),
+      { retryable: errorObject.retryable === true },
+    )
   }
   const status = Number(errorObject?.status) || 502
-  return jsonError(status, String(errorObject?.message || errorObject), errorObject?.code || CODES.upstream, typeOfStatus(status))
+  return jsonError(
+    status,
+    String(errorObject?.message || errorObject),
+    errorObject?.code || CODES.upstream,
+    typeOfStatus(status),
+    { retryable: errorObject?.retryable === true },
+  )
 }
 
 // ToDesk 侧响应经常把错误塞进 200 + {code, msg}。这里把「像错误」的 code 归一。
@@ -80,4 +92,24 @@ export function messageOf(payload) {
     payload?.data?.msg ||
     ""
   )
+}
+
+/** 只有这些才算「令牌真的不能用了」；网络/5xx/模型级 403 不该把账号标成已退出 */
+export function isAuthFailure(error) {
+  if (!error) return false
+  if (error.status === 401) return true
+  if (String(error.code || "") === "SESSION_EXPIRED") return true
+  const business = String(error.business || "")
+  if (business === "200007" || business === "200009") return true
+  return isAuthMessage(error.message)
+}
+
+/** 网关/上游错误文本里的真鉴权失败（WS res 错误、runError 都用它判 401） */
+export function isAuthMessage(text) {
+  return /令牌不被接受|认证令牌无效|未提供认证令牌|SESSION_EXPIRED|token.*invalid|invalid or expired|unauthori/i.test(String(text || ""))
+}
+
+/** 限流（不是余额、不是鉴权）：映射 429 + retry-after，别让上层当 502 重试风暴 */
+export function isRateLimitMessage(text) {
+  return /请求过于频繁|操作过于频繁|限流|频率限制|rate.?limit|too many requests|throttl/i.test(String(text || ""))
 }

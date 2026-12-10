@@ -342,3 +342,115 @@ test("ack.runStarted=false + 余额不足 → 402，不是 502", async () => {
     },
   )
 })
+
+// 只有 onmessage/onopen/onclose/onerror 的老式 socket（某些 polyfill）：
+// 帧处理必须和 addEventListener 那条路完全一致（402 映射 / drain / 断线兜底）。
+class LegacySocket {
+  constructor() {
+    this.frames = []
+    this.replies = new Map()
+    this.closed = false
+  }
+  send(text) {
+    const frame = JSON.parse(text)
+    this.frames.push(frame)
+    const reply = this.replies.get(frame.method)
+    if (reply) queueMicrotask(() => reply(frame, this))
+  }
+  deliver(message) {
+    if (typeof this.onmessage === "function") this.onmessage({ data: JSON.stringify(message) })
+  }
+  close() {
+    this.closed = true
+  }
+}
+
+const openLegacyWith = (socket) => (url) => {
+  assert.match(url, /^wss:\/\//)
+  queueMicrotask(() => {
+    if (typeof socket.onopen === "function") socket.onopen()
+    socket.deliver({ type: "event", event: "connect.challenge", payload: {} })
+  })
+  return socket
+}
+
+function makeLegacyGateway({ sendError = null, events = [] } = {}) {
+  const socket = new LegacySocket()
+  socket.replies.set("connect", (frame, self) => self.deliver({ type: "res", id: frame.id, ok: true, payload: {} }))
+  socket.replies.set("sessions.create", (frame, self) =>
+    self.deliver({ type: "res", id: frame.id, ok: true, payload: { sessionKey: "agent:1:legacy" } }),
+  )
+  socket.replies.set("chat.send", (frame, self) => {
+    if (sendError) {
+      self.deliver({ type: "res", id: frame.id, ok: false, error: { message: sendError } })
+      return
+    }
+    self.deliver({ type: "res", id: frame.id, ok: true, payload: { runId: "r", status: "started" } })
+    queueMicrotask(() => {
+      for (const event of events) self.deliver(event)
+    })
+  })
+  return socket
+}
+
+test("老式 onmessage socket：余额不足同样映射 402", async () => {
+  const socket = makeLegacyGateway({ sendError: "积分不足，请先签到" })
+  await assert.rejects(
+    () =>
+      runOpenClawChat({
+        token: "tok_test",
+        messages: [{ role: "user", content: "hi" }],
+        openSocket: openLegacyWith(socket),
+        timeoutMs: 5000,
+        idleTimeoutMs: 2000,
+      }),
+    (error) => {
+      assert.equal(error.status, 402)
+      assert.equal(error.code, "insufficient_quota")
+      return true
+    },
+  )
+})
+
+test("老式 onmessage socket：session.drain 中断本轮报 502", async () => {
+  const socket = makeLegacyGateway({
+    events: [{ type: "event", event: "session.drain", payload: {} }],
+  })
+  await assert.rejects(
+    () =>
+      runOpenClawChat({
+        token: "tok_test",
+        messages: [{ role: "user", content: "hi" }],
+        openSocket: openLegacyWith(socket),
+        timeoutMs: 5000,
+        idleTimeoutMs: 2000,
+      }),
+    (error) => {
+      assert.equal(error.status, 502)
+      assert.match(error.message, /会话被重置/)
+      return true
+    },
+  )
+})
+
+test("final 带完整文本且已出字是其前缀时补发尾巴，不截断也不重复", async () => {
+  const socket = makeGateway({})
+  socket.replies.set("chat.send", (frame, self) => {
+    self.deliver({ type: "res", id: frame.id, ok: true, payload: { runId: "r", status: "started" } })
+    queueMicrotask(() => {
+      self.deliver({ type: "event", event: "agent", payload: { stream: "assistant", data: { delta: "你好" } } })
+      self.deliver({ type: "event", event: "chat", payload: { sessionKey: "agent:1:test", state: "final", message: { content: "你好世界" } } })
+    })
+  })
+  const deltas = []
+  const result = await runOpenClawChat({
+    token: "tok_test",
+    messages: [{ role: "user", content: "hi" }],
+    openSocket: openWith(socket),
+    onDelta: (delta) => deltas.push(delta),
+    timeoutMs: 5000,
+    idleTimeoutMs: 2000,
+  })
+  assert.equal(result.text, "你好世界")
+  assert.deepEqual(deltas, ["你好", "世界"])
+})

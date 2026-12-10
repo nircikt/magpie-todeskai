@@ -27,7 +27,9 @@ export async function accountLoginToAiApi({ accountToken, refreshToken = "", sig
   // 1) 直连
   try {
     const user = await fetchUser({ token, signal })
-    return { ok: true, token, refreshToken, user, note: "（账号令牌直连）" }
+    if (user && typeof user === "object") {
+      return { ok: true, token, refreshToken, user, note: "（账号令牌直连）" }
+    }
   } catch {
     // 落到交换
   }
@@ -81,6 +83,10 @@ export async function resolveLoginState({ token, refreshToken, signal } = {}) {
 async function verifyToken({ token, refreshToken, signal, note = "" }) {
   try {
     const user = await fetchUser({ token, signal })
+    // 200 但 body 是 null/非对象：不算校验通过（否则「verified」是假的）
+    if (!user || typeof user !== "object") {
+      return { ok: false, error: "登录态没有通过校验：/user/get 没返回用户信息" }
+    }
     return { ok: true, token, refreshToken: refreshToken || "", user, note }
   } catch (error) {
     if (error instanceof TodeskError && (error.status === 401 || error.code === "SESSION_EXPIRED") && refreshToken) {

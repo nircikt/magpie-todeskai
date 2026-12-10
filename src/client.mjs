@@ -237,17 +237,20 @@ export function extractJwtNearKey(buffer, keyName, { maxGap = 120 } = {}) {
   if (!Buffer.isBuffer(buffer) || !buffer.length) return ""
   const latin1 = buffer.toString("latin1")
   let index = latin1.indexOf(keyName)
+  // ⚠ 取**最后一个**匹配：同一 log 里令牌被轮换写过多次时，第一个是已被换掉的旧令牌，
+  //   拿它去校验/续期必失败，尽管盘上就有新令牌。
+  let last = ""
   while (index >= 0) {
     const start = latin1.indexOf("eyJ", index + keyName.length)
     if (start >= 0 && start - index <= maxGap) {
       let end = start
       while (end < latin1.length && /[A-Za-z0-9_\-\.]/.test(latin1[end])) end++
       const jwt = latin1.slice(start, end)
-      if (jwt.split(".").length === 3 && jwt.length > 40) return jwt
+      if (jwt.split(".").length === 3 && jwt.length > 40) last = jwt
     }
     index = latin1.indexOf(keyName, index + 1)
   }
-  return ""
+  return last
 }
 
 /** 从 leveldb 二进制里直接抠两个令牌 */
@@ -262,42 +265,54 @@ export function tokensFromBinary(buffer) {
 export function readFromClientDisk() {
   const roots = candidateRoots()
   const seen = []
+  // ⚠ 新 log 优先：readdir 顺序旧 log 在前，首个命中会拿到已轮换的旧令牌
+  const logs = []
   for (const root of roots) {
-    const logs = findLeveldbLogs(root)
-    for (const logPath of logs) {
-      let buffer
+    for (const logPath of findLeveldbLogs(root)) {
+      let at = 0
       try {
-        buffer = readFileSync(logPath)
+        at = statSync(logPath).mtimeMs
       } catch {
-        // 客户端正在运行时文件被独占：这是**预期情况**，用共享读再试
-        try {
-          const fd = openSync(logPath, "r")
-          const stat = fstatSync(fd)
-          buffer = Buffer.alloc(stat.size)
-          readSync(fd, buffer, 0, buffer.length, 0)
-          closeSync(fd)
-        } catch {
-          // 真读不到就跳过
-        }
+        // 读不到 mtime 就排最后
       }
-      if (!buffer || buffer.length < 32) continue
-
-      // 主路径：二进制直扫 JWT（绕过 LevelDB/CRC 解析的所有坑）
-      const fromBinary = tokensFromBinary(buffer)
-      if (fromBinary.token || fromBinary.refreshToken) {
-        return { ...fromBinary, source: logPath }
-      }
-
-      // 兜底：用 WriteBatch 解析（某些版本编码不同）
-      const pairs = parseLeveldbLog(buffer)
-      const found = tokensFromPairs(pairs)
-      if (found.token || found.refreshToken) {
-        return { ...found, source: logPath }
-      }
-      seen.push(logPath)
+      logs.push({ logPath, at })
     }
   }
-  return { token: "", refreshToken: "", source: "", seenLogs: seen.length }
+  logs.sort((a, b) => b.at - a.at)
+  const best = { token: "", refreshToken: "", source: "" }
+  for (const { logPath } of logs) {
+    if (best.token && best.refreshToken) break
+    let buffer
+    try {
+      buffer = readFileSync(logPath)
+    } catch {
+      // 客户端正在运行时文件被独占：这是**预期情况**，用共享读再试
+      try {
+        const fd = openSync(logPath, "r")
+        const stat = fstatSync(fd)
+        buffer = Buffer.alloc(stat.size)
+        readSync(fd, buffer, 0, buffer.length, 0)
+        closeSync(fd)
+      } catch {
+        // 真读不到就跳过
+      }
+    }
+    if (!buffer || buffer.length < 32) continue
+
+    // 主路径：二进制直扫 JWT（绕过 LevelDB/CRC 解析的所有坑）
+    let found = tokensFromBinary(buffer)
+    if (!found.token && !found.refreshToken) {
+      // 兜底：用 WriteBatch 解析（某些版本编码不同）
+      found = tokensFromPairs(parseLeveldbLog(buffer))
+    }
+    if (found.token || found.refreshToken) {
+      if (!best.token && found.token) best.token = found.token
+      if (!best.refreshToken && found.refreshToken) best.refreshToken = found.refreshToken
+      if (!best.source) best.source = logPath
+    }
+    seen.push(logPath)
+  }
+  return { ...best, seenLogs: seen.length }
 }
 
 /**

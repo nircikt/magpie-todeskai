@@ -31,10 +31,10 @@ export function exposedId(upstreamId) {
   return `${EXPOSED_PREFIX}${breakId(upstreamId)}`
 }
 
-/** 暴露 id → 上游 id；没带前缀的原样返回（兼容旧客户端直接发上游 id）。 */
+/** 暴露 id → 上游 id；没带前缀的原样返回（兼容旧客户端直接发上游 id）。前缀大小写不敏感。 */
 export function upstreamIdOf(modelId) {
   const id = String(modelId ?? "")
-  return id.startsWith(EXPOSED_PREFIX) ? healId(id.slice(EXPOSED_PREFIX.length)) : id
+  return /^tds-/i.test(id) ? healId(id.slice(EXPOSED_PREFIX.length)) : id
 }
 
 const ALL_FALSE = Object.freeze({ text: false, image: false, audio: false, video: false, pdf: false })
@@ -93,6 +93,8 @@ export function fallbackModels() {
       score: builtin.score,
     })
   }
+  // 兜底目录打标记：宿主据此知道「这不是权威在线目录」，稍后还会重试拉真目录
+  Object.defineProperty(catalog, Symbol.for("magpie.fellBack"), { value: true, enumerable: false })
   return catalog
 }
 

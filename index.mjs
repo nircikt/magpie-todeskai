@@ -13,10 +13,10 @@ import { readFileSync } from "node:fs"
 import { AI_API, PROVIDER, PROVIDER_NAME, siteSnapshot } from "./src/context.mjs"
 import { exchangeAiApiToken, fetchAvailableModels, fetchUser, refreshAccessToken, ucPasswordLogin } from "./src/api.mjs"
 import { findBrowser, openLoginAndReadToken } from "./src/browser.mjs"
-import { clientLoginAvailable, findClientExecutable, importFromClient, waitForClientToken } from "./src/client.mjs"
+import { clientLoginAvailable, findClientExecutable, importFromClient, readFromClientDisk, waitForClientToken } from "./src/client.mjs"
 import { accountLabel, isExpired, maskToken, normalizeCredential } from "./src/credential.mjs"
 import { runOpenClawChat, sessionKeyFor, textOfChatEvent } from "./src/chat.mjs"
-import { CODES, errorResponse, jsonError, notImplemented, signInRequired } from "./src/errors.mjs"
+import { CODES, errorResponse, isAuthFailure, jsonError, notImplemented, signInRequired } from "./src/errors.mjs"
 import { configureHttp } from "./src/http.mjs"
 import { exposedId, fallbackModels, fromAvailableModels, modelListOf, upstreamIdOf } from "./src/models.mjs"
 import { accountLoginToAiApi, parsePastedLogin, resolveLoginState } from "./src/session.mjs"
@@ -51,15 +51,7 @@ function tokenExpiryMs(token) {
   }
 }
 
-/** 只有这些才算「令牌真的不能用了」；网络/5xx 不该把账号标成已退出 */
-function isAuthFailure(error) {
-  if (!error) return false
-  if (error.status === 401 || error.status === 403) return true
-  if (String(error.code || "") === "SESSION_EXPIRED") return true
-  const business = String(error.business || "")
-  if (business === "200007" || business === "200009") return true
-  return /令牌不被接受|认证令牌无效|SESSION_EXPIRED|token.*invalid|unauthori/i.test(String(error.message || ""))
-}
+/** 只有这些才算「令牌真的不能用了」；网络/5xx/模型级 403 不该把账号标成已退出（实现在 errors.mjs，WS 路共用） */
 
 function credentialOf(auth) {
   // ⚠ 不要认 auth.refresh：refresh_token 不是 access token，拿去打上游必然 401，
@@ -90,15 +82,42 @@ function credentialOf(auth) {
   return { ok: true, credential: normalized.credential }
 }
 
+// 目录缓存：成功 10 分钟 / 失败 30 秒 + inflight 去重（以前每次 /models 都直打上游）
+const CATALOG_TTL_MS = 10 * 60_000
+const CATALOG_FAIL_TTL_MS = 30_000
+let catalogCache = null
+let catalogInflight = null
+
 async function catalogFor(token, signal) {
-  try {
-    const payload = await fetchAvailableModels({ token, signal })
-    const live = fromAvailableModels(payload)
-    if (Object.keys(live).length) return live
-  } catch {
-    // 目录接口挂了不影响对话
+  const now = Date.now()
+  if (
+    catalogCache &&
+    catalogCache.token === token &&
+    now - catalogCache.at < (catalogCache.failed ? CATALOG_FAIL_TTL_MS : CATALOG_TTL_MS)
+  ) {
+    return catalogCache.catalog
   }
-  return fallbackModels()
+  if (catalogInflight) return catalogInflight
+  catalogInflight = (async () => {
+    try {
+      const payload = await fetchAvailableModels({ token, signal })
+      const live = fromAvailableModels(payload)
+      if (Object.keys(live).length) {
+        catalogCache = { at: Date.now(), catalog: live, failed: false, token }
+        return live
+      }
+    } catch {
+      // 目录接口挂了不影响对话
+    }
+    const fallback = fallbackModels()
+    catalogCache = { at: Date.now(), catalog: fallback, failed: true, token }
+    return fallback
+  })()
+  try {
+    return await catalogInflight
+  } finally {
+    catalogInflight = null
+  }
 }
 
 function usageOfText(promptText, completionText) {
@@ -396,7 +415,7 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
             const { token } = credentialState.credential
 
             if (/\/models$/.test(pathname)) {
-              const catalog = await catalogFor(token)
+              const catalog = await catalogFor(token, init?.signal)
               return Response.json({ object: "list", data: modelListOf(catalog) })
             }
 
@@ -427,8 +446,17 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
               )
             }
 
-            const wantsStream = body.stream !== false
+            // OpenAI 兼容语义：省略 stream 默认**非流式**（以前默认流式，非流式客户端拿到 SSE 解析失败）
+            const wantsStream = body.stream === true
             const modelId = String(body.model ?? "")
+            if (!modelId) {
+              return jsonError(
+                400,
+                "缺少 model 字段：OpenAI 兼容请求必须指定模型（可选 id 见 /v1/models）",
+                CODES.invalidRequest,
+                "invalid_request_error",
+              )
+            }
 
             // ⚠ 图片/文件输入直接说清楚：上游 chat.send 的 message 只收一个字符串，
             //   硬转发只会「贴图成功、模型看不见」——比报错更难查。
@@ -448,6 +476,20 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
             if (outerSignal) {
               if (outerSignal.aborted) abortController.abort()
               else outerSignal.addEventListener("abort", () => abortController.abort(), { once: true })
+            }
+
+            // ⚠ 实测：上游 chat.send 对未知模型 id **不拒收**，照跑默认模型并扣默认模型的积分。
+            //   客户端拼错模型名会静默烧错模型的钱，所以发送前先对照目录拒掉（裸旧 id 先归一再比）。
+            const catalog = await catalogFor(token, abortController.signal)
+            const catalogKey = catalog[modelId] ? modelId : exposedId(upstreamIdOf(modelId))
+            if (!catalog[catalogKey]) {
+              return jsonError(
+                404,
+                `模型 ${modelId} 不在 ToDesk AI 目录里：上游对未知 id 不报错、会照跑默认模型并扣它的积分，` +
+                  `所以这里直接拒掉。可选 id 见 /v1/models。`,
+                "model_not_found",
+                "invalid_request_error",
+              )
             }
 
             // 会话复用：OpenAI 兼容请求里的 user / conversation_id 作为稳定会话键，
@@ -479,7 +521,7 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
                   object: "chat.completion",
                   created: Math.floor(Date.now() / 1000),
                   model: modelId || PROVIDER,
-                  choices: [{ index: 0, message: { role: "assistant", content: turn.text }, finish_reason: "stop" }],
+                  choices: [{ index: 0, message: { role: "assistant", content: turn.text }, finish_reason: turn.truncated ? "length" : "stop" }],
                   usage: usageOfText(JSON.stringify(body.messages || []), turn.text),
                 })
               } catch (errorObject) {
@@ -492,6 +534,41 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
             const encoder = new TextEncoder()
             let closed = false
             let stopHeartbeat = () => {}
+
+            // 两阶段流：先等上游「第一个真 delta」或「错误」，首字节之前失败直接返回真实状态码。
+            // 以前先吐 role 帧再 await runTurn，任何上游失败（鉴权/余额/超时）都被吞成 200 SSE：
+            // provider test 假 ✓、网关记 200、signIn:expired 不冒泡、账号不标失效、无 failover。
+            const buffered = []
+            let liveWrite = null
+            let firstResolve = null
+            const firstChunk = new Promise((resolve) => {
+              firstResolve = resolve
+            })
+            const push = (delta) => {
+              if (liveWrite) liveWrite(delta)
+              else buffered.push(delta)
+              firstResolve()
+            }
+            const turnPromise = runTurn({
+              onDelta: (delta) => push({ content: delta }),
+              onReasoning: (delta) => push({ reasoning_content: delta }),
+            })
+            let earlyTurn = null
+            turnPromise.then(
+              (turn) => {
+                earlyTurn = turn
+                firstResolve()
+              },
+              () => firstResolve(),
+            )
+            try {
+              await Promise.race([firstChunk, turnPromise])
+            } catch (errorObject) {
+              return errorResponse(errorObject)
+            }
+            if (earlyTurn && !earlyTurn.text) {
+              return jsonError(502, "上游这一轮没有输出文字（可能只跑了工具）。换成流式再看过程，或改一下指令。", CODES.upstream)
+            }
 
             const stream = new ReadableStream({
               async start(controller) {
@@ -517,14 +594,15 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
                       choices: [{ index: 0, delta, finish_reason: finishReason }],
                     })}\n\n`,
                   )
+                liveWrite = (delta) => frame(delta)
 
                 try {
                   frame({ role: "assistant", content: "" })
-                  const turn = await runTurn({
-                    onDelta: (delta) => frame({ content: delta }),
-                    onReasoning: (delta) => frame({ reasoning_content: delta }),
-                  })
-                  frame({}, "stop")
+                  for (const delta of buffered) frame(delta)
+                  buffered.length = 0
+                  const turn = earlyTurn || (await turnPromise)
+                  // 中途断线拿到的半截回答标 length，不伪装成 stop 的完整回答
+                  frame({}, turn.truncated ? "length" : "stop")
                   write(
                     `data: ${JSON.stringify({
                       id: messageId,
@@ -537,6 +615,7 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
                   )
                   write("data: [DONE]\n\n")
                 } catch (errorObject) {
+                  // 首字节之后的中途失败：HTTP 已 200 改不了状态，只能 SSE 错误帧 + [DONE]
                   const payload = await errorResponse(errorObject)
                     .json()
                     .catch(() => ({ error: { message: String(errorObject?.message || errorObject) } }))
@@ -611,14 +690,23 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
           const newToken = swapped?.access_token || swapped?.token || swapped?.accessToken || ""
           const newRefresh = swapped?.refresh_token || swapped?.refreshToken || refreshToken
           if (!newToken) return {}
-          const user = await fetchUser({ token: newToken })
+          // ⚠ 换新成功就立刻把新凭据交回去：ToDesk 会轮换 refresh_token，
+          //   若先 fetchUser 且它网络失败就 throw，新 refresh 不落库 → 账号永久死掉。
+          //   昵称只是显示字段，读不到就沿用旧的。
+          let label = meta.label
+          try {
+            const user = await fetchUser({ token: newToken })
+            label = accountLabel(user) || label
+          } catch {
+            // 显示名降级，不影响凭据落库
+          }
           return {
             access: newToken,
             key: newToken,
             refresh: newRefresh,
             expires: tokenExpiryMs(newToken),
-            accountId: accountLabel(user) || meta.label,
-            metadata: { ...meta, label: accountLabel(user) || meta.label, state: "verified", refreshToken: newRefresh },
+            accountId: label,
+            metadata: { ...meta, label, state: "verified", refreshToken: newRefresh },
           }
         } catch (error) {
           // 200012 = 还没过期，不算失败
@@ -645,7 +733,7 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
             {
               id: "auto-tasks",
               label: "自动任务领积分",
-              confirm: "会上传图片/PDF、跑满剩余对话并领取可领任务，约 1-2 分钟，期间会消耗少量积分。继续吗？",
+              confirm: "会上传图片/PDF、跑至多 6 轮对话并领取可领任务，约 1-3 分钟，期间会消耗少量积分。继续吗？",
             },
           ]
           return result
@@ -704,8 +792,13 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
                   failures += 1
                   notes.push(`签到失败：${String(signin.error || "未知原因").slice(0, 60)}`)
                 }
-              } else if (data?.success === false || alreadyThere) {
+              } else if (alreadyThere) {
                 notes.push("今日已签到")
+              } else if (data?.success === false) {
+                // 非「已领」原因的 success:false 是真失败：以前一律报「今日已签到」，
+                //  magpie 把这一天记成已完成，失败被永久跳过
+                failures += 1
+                notes.push(`签到失败：${String(data?.error || data?.msg || "上游报 success=false").slice(0, 60)}`)
               } else {
                 // ⚠ 只有真的报了数字才加；以前默认 +100，签到给 20/50 的时候也会报成 100
                 const points = Number(data?.points ?? data?.credit ?? data?.reward ?? NaN)
@@ -733,7 +826,7 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
                   notes.push(`每日积分领取失败：${String(daily.error || "").slice(0, 50)}`)
                 }
               } else {
-                const gained = Number(daily?.result?.points ?? daily?.result?.credit ?? NaN)
+                const gained = Number(daily?.result?.points ?? daily?.result?.credit ?? daily?.result?.points_granted ?? NaN)
                 if (Number.isFinite(gained) && gained > 0) claimedCredit += gained
                 notes.push("每日积分已领")
               }
@@ -748,7 +841,7 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
             // 签到已由上面处理，这里跳过避免重复。
             attempts += 1
             try {
-              const report = await autoRunAll({ token, skipSignIn: true })
+              const report = await autoRunAll({ token, skipSignIn: true, maxConversationTurns: 6 })
               const gained = Math.max(0, Number(report.after || 0) - Number(report.before || 0))
               claimedCredit += gained
               notes.push(`自动任务 +${gained}（${report.before}→${report.after}）`)
@@ -782,6 +875,7 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
             token: credentialState.credential.token,
             signal,
             skipSignIn: true,
+            maxConversationTurns: 6,
           })
           const gained = Number(report.after || 0) - Number(report.before || 0)
           const remainingText = report.remainingTasks?.length

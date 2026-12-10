@@ -294,3 +294,51 @@ magpie providers | Select-String ToDesk
 
 模型名从 `todeskai/<上游id>` 换成 `todeskai/tds-<双横线编码>`（对照表见 README「模型与消耗倍率」）。
 换 id 后需重新选择暴露模型：`magpie provider models todeskai tds-deepseek--v4.1--flash …`（7 个），再 `magpie provider on todeskai`；旧选择列表里的裸 id 已不在目录中，会显示 0 of 7。
+
+## 十一、第三轮全面自检（0.13.0，2026-12-11）
+
+方法：两路独立只读审查（认证/任务链路、转发/流式链路）+ 主会话逐行复核；每条候选先取代码证据再修，不盲改。
+门禁：128 测试 / 88 契约断言 / 11 冒烟全绿（WS 替身 + fetch stub；smoke 离线段不再打真实上游）。网关活体验证：/v1/models 7/7 诚实；空 messages+stream:true → 400 JSON（两阶段生效）；未知模型探针实测上游照跑默认模型（in=159/out=29，usage.jsonl route 1796907378838）→ 据此新增发送前目录校验 404。
+
+### 11.1 确认并修复（23 处）
+
+| # | 级别 | 位置 | 现象 | 修法 |
+|---|---|---|---|---|
+| 1 | P1 | index.mjs import | refresh 路①漏 import readFromClientDisk，ReferenceError 被吞，跟随客户端新令牌从不生效 | 补 import + 磁盘路测试 + check 静态断言 |
+| 2 | P1 | index.mjs 流式 | 先吐 role 帧再 await，上游错误吞成 200 SSE（假成功/无 failover） | 两阶段流：首字节前失败返回真实状态码 |
+| 3 | P1 | http.mjs body | response.text().catch(()=>"") 把卡死 body 当成功；null user 也 verified | 读失败抛错；499/504/仅 GET retryable |
+| 4 | P1 | chat.mjs res | 真鉴权失败只映射 402/502，宿主不续期 | isAuthMessage → 401；限流文本 → 429 |
+| 5 | P1 | http.mjs 状态 | 403→401 打死账号；404/400→502 重试风暴 | 4xx 原样透传，5xx 归 502 |
+| 6 | P1 | usage.mjs daily | 只知总量时 used:0，用尽账号被当新账号 | dailyLeft null 省略 used |
+| 7 | P1 | index.mjs refresh② | 换新后先 fetchUser，失败 throw 丢新 refresh_token | 换新即落库，昵称降级 |
+| 8 | P1 | browser.mjs reg | execFileSync 21 次×8s 冻宿主（0.11 漏改路） | 异步 execFile + 路径短路 + 缓存 |
+| 9 | P1 | browser.mjs CDP | close 不 reject pending、send 无超时 → 登录假死 | rejectAll + 15s 每调用超时 |
+| 10 | P1 | client.mjs 磁盘 | 取最旧 JWT / 旧 log 优先 → 拿已轮换旧令牌 | 取最后匹配 + mtime 降序 |
+| 11 | P2 | index.mjs stream | 省略 stream 默认流式（OpenAI 语义反） | body.stream === true；缺 model 400 |
+| 12 | P2 | index.mjs 流式空 | 空正文 stop+[DONE] 假成功 | 502 同非流式口径 |
+| 13 | P2 | chat.mjs close | 半截回答伪装 stop | truncated → finish_reason length |
+| 14 | P2 | chat.mjs 双流 | agent→chat 推两遍；includes 去重吞思考 | 累计前缀去重 |
+| 15 | P2 | chat.mjs 缓存 | 键仅 sessionId，跨账号串会话 | token 指纹 + 200 上限 |
+| 16 | P2 | options.mjs | maxHistory ""→0 静默丢历史 | 空值回落 6 |
+| 17 | P2 | credential.mjs | 无 token JSON 照收；query + 解成空格；仅 refresh 照收 | 三处形状拒绝/保 + |
+| 18 | P2 | automation.mjs | 上传无超时、200 业务码假成功 | 60s 超时 + 归一；checkin/action 6 轮上限 |
+| 19 | P2 | errors/http 429 | 错误体无余额命中词 → 指数 again | 补命中词 + retry-after |
+| 20 | P2 | index.mjs 目录 | 无 TTL/inflight；兜底无 fellBack 标记 | 10min/30s + inflight + Symbol 标记 |
+| 21 | P2 | index.mjs checkin | success:false 报已签到；漏 points_granted | 计 failures；补字段 |
+| 22 | P2 | tools/check/smoke | 打印真令牌前缀；卫生断言恒真；离线冒烟打上游 | maskToken；条件 ok；fetch stub |
+| 23 | P1 | index.mjs 目录校验 | 未知模型 id 上游不拒收、照跑默认模型扣错钱（活体实测） | 发送前对照目录 404 model_not_found；裸旧 id 归一兼容 |
+
+### 11.2 审查提出但判定不改（记录理由）
+
+- usage 全接口失败返回空窗口无 error：刻意不标 signIn（magpie #6078 棘轮），窗口空≠账号失效。
+- options「每请求现读」读的是工厂快照：宿主是否原地 mutate 未活体证实，checkin 走 extra.input 已是活读；不改装配语义。
+- 上游 id 若未来以 tds- 开头会被裸兼容路误剥：当前 7 id 无此形状，编码单射可逆已锁测试。
+- launcher 父进程先退时 child.kill 打不到真浏览器：窗口残留属体验问题，profile 删除已 unref 延迟重试，不动进程树语义。
+
+### 11.3 门禁（0.13.0）
+
+```powershell
+& $node --test              # 127 通过 / 0 失败
+& $node scripts\check.mjs   # 88 通过 / 0 失败
+& $node tools\smoke.mjs     # 11/11 通过（离线段真离线）
+```

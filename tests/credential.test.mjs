@@ -42,6 +42,12 @@ test("太短与带空格都拒绝", () => {
   assert.equal(normalizeCredential("").ok, false)
 })
 
+test("只粘 refresh_token 拒绝：它不是访问令牌，拿去打上游必 401", () => {
+  const result = normalizeCredential("refresh_token=r1234567890123")
+  assert.equal(result.ok, false)
+  assert.match(result.message, /refresh_token/)
+})
+
 test("JWT 形状能读出过期时间", () => {
   const payload = Buffer.from(JSON.stringify({ exp: 4102444800 })).toString("base64url")
   const token = `aaa.${payload}.bbb`

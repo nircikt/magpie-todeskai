@@ -8,6 +8,7 @@
 import assert from "node:assert/strict"
 
 import { TodeskPlugin, _internal } from "../index.mjs"
+import { configureHttp } from "../src/http.mjs"
 
 const results = []
 function check(name, fn) {
@@ -41,6 +42,13 @@ check("登录方法 ≥5 条（粘贴 / 客户端导入 / 浏览器粘贴 / 手�
     assert.equal(typeof method.authorize, "function")
     assert.ok(method.label)
   }
+})
+
+// 离线段不打真实上游：注入 fetch stub（一律 401 业务码），--live 段再恢复真 fetch。
+// 以前「离线」冒烟其实会向 ai.todeskai.com 发免费 auth/catalog 请求，名不副实。
+const realFetch = globalThis.fetch
+configureHttp({
+  fetch: async () => new Response(JSON.stringify({ code: 200007, msg: "offline stub" }), { status: 401 }),
 })
 
 await checkAsync("假令牌 completeLogin 必须返回 failed（登录态读取）", async () => {
@@ -101,6 +109,7 @@ check("/models 的 OpenAI 列表形状", () => {
 })
 
 if (process.argv.includes("--live")) {
+  configureHttp({ fetch: realFetch })
   const token = process.env.TODESK_TOKEN || ""
   await checkAsync("live：OpenClaw 网关握手（需要 TODESK_TOKEN）", async () => {
     assert.ok(token, "没给 TODESK_TOKEN")

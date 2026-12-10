@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.13.0 — 2026-12-11
+
+第三轮全面自检（两路独立只读审查 + 逐行复核 + 网关活体探针）：修 23 处确认 bug，新增 23 个回归测试（128 测试 / 88 契约断言 / 11 冒烟全绿）。
+
+### P1（静默失效 / 假成功 / 打死账号 / 烧错钱）
+
+- **未知模型 id 静默烧默认模型的钱**（活体探针实测：`tds-nope--x` 上游照跑、out=29 tokens）：发送前对照目录，未知 id 直接 404 model_not_found；裸旧 id 归一后仍兼容。
+
+### P1（静默失效 / 假成功 / 打死账号）
+
+- **refresh 路①永久静默死掉**：`index.mjs` 漏 import `readFromClientDisk`，ReferenceError 被 try/catch 吞掉，「跟随客户端新令牌」从不生效。补 import + 磁盘路回归测试 + check 静态断言。
+- **流式把上游错误吞成 200 SSE**：先吐 role 帧再 await，鉴权/余额/超时全变假成功（provider test 假 ✓、无 failover）。改两阶段流：首字节前失败直接返回真实状态码；首字节后中途失败才走 SSE 错误帧。
+- **body 读失败吞成空字符串**：200+卡死 body 被当成功，登录校验拿 null user 也报 verified。读失败现在抛错；取消 499 / 本地超时 504 / 仅 GET 连接层错误 retryable。
+- **WS 真鉴权失败从不产 401**：res 错误只分 402/502，令牌被拒时宿主不续期不标账号。新增 `isAuthMessage` 共用判定 → 401 SESSION_EXPIRED；限流文本 → 429（带 retry-after）。
+- **HTTP 403 折成 401、4xx 折成 502**：模型级/权限级 403 打死整账号；404/400 触发网关重试风暴。4xx 原样透传（402/403/404/400/422），5xx 才归 502。
+- **每日额度窗口凭空 used:0**：只知总量不知剩余时 `percentUsed` 把 null 当满额 → 用尽账号被当新账号排路由队首。daily 窗口照积分窗口加守卫：省略 used。
+- **refresh 换新后先 fetchUser 再落库**：fetchUser 网络失败就 throw，轮换后的新 refresh_token 丢失 → 账号永久死。换新成功立即返回合并凭据，昵称读不到只降级显示。
+- **findBrowser 同步 execFileSync 冻宿主**：7 浏览器 ×3 hive ×8s 最坏近三分钟（0.11 声称已改异步但浏览器路漏改）。改异步 execFile + 常见路径命中短路注册表 + 结果缓存。
+- **CDP send 无超时、close 不 reject**：用户中途关登录窗口 → await 永不返回 → 登录 callback 假死。close/error reject 全部 pending + 每调用 15s 超时。
+- **磁盘读令牌取最旧**：同 log 多次轮换写 / 多 log 并存时拿到已换掉的旧令牌。extractJwtNearKey 取最后匹配；log 按 mtime 降序、token/refresh 各取最新命中。
+
+### P2（形状 / 语义 / 成本）
+
+- **省略 stream 默认流式**（OpenAI 语义是非流式）：改 `body.stream === true`；缺 model 字段给 400（OpenAI 必填）。
+- **流式空正文记成功**：与非流式同口径 502。
+- **中途断线半截回答伪装 stop**：标 `truncated`，finish_reason=length（流式与非流式一致）。
+- **agent→chat 同段推两遍 / 思考子串去重吞字**：改累计前缀去重（正文与 reasoning 共用一套），final 全文只补尾巴。
+- **会话缓存不隔离账号**：缓存键加 token 指纹 + 200 条上限；多账号共用 conversation_id 不再串会话。
+- **maxHistory 空串→0 静默丢历史**：空串/null/undefined 回落 6，只有显式 0 才不带历史。
+- **粘贴形状**：无 token 字段的 JSON 不再当裸令牌照收；query 里的 `+` 不再被 URLSearchParams 解成空格；只粘 refresh_token 明确拒绝。
+- **上传无超时 / 不归一业务码**：60s 超时 + 取消 499 + 200 业务错误码归一失败；checkin/action 路对话刷取上限 6 轮（CLI 仍 40），按钮文案同步。
+- **429 错误体补余额命中词**：网关走 failCredit 秒透，不再指数 again 重试放大限流。
+- **目录无缓存**：成功 10 分钟 / 失败 30 秒 + inflight 去重；兜底目录打 `Symbol.for("magpie.fellBack")` 标记。
+- **checkin 把 success:false 报「今日已签到」**：非已领原因计 failures；每日积分补认 points_granted。
+- **签到/任务 CLI 打印真令牌前 20 字符**：改 maskToken；auto-points 硬编码 /2600 改读 report.total。
+- **check.mjs 卫生断言恒真 / 冒烟「离线」实打上游**：卫生 ok 以无 problems 为条件；离线段注入 fetch stub，--live 才恢复真 fetch。
+- **WS send 抛错挂到超时**：先登记 pending 再 send，send 抛错立即 reject。
+
+### 客户端注意
+
+- 省略 `stream` 现在返回 JSON（OpenAI 语义）；要 SSE 显式 `stream:true`。magpie 网关自身总是带 stream:true，不受影响。
+- 缺 `model` 字段现在 400；**未知模型 id 现在 404**（上游对未知 id 不报错、照跑默认模型扣错钱）；模型 id 对照表见 README（0.12.0 的双横线编码不变）。
+- 半截回答的 finish_reason 为 `length`，客户端可据此提示重试。
+
 ## 0.12.0 — 2026-12-10
 
 路径 A：暴露模型 id 改为 `tds-` 前缀 + 双横线编码，脱开 magpie 内置 models.dev 目录的家族/后缀匹配，让 `/v1/models` 不再回假上下文档位 / 假价格 / 假思考档位（105 个测试、86 条契约断言、11 项冒烟全绿；0 上游付费调用）。

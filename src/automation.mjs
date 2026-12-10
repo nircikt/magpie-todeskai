@@ -13,7 +13,7 @@
 
 
 import { readFromClientDisk } from "./client.mjs"
-import { TodeskError } from "./errors.mjs"
+import { TodeskError, codeOf, isSuccessCode, messageOf } from "./errors.mjs"
 import { httpFetch, isCreditShortage } from "./http.mjs"
 import { AI_API } from "./context.mjs"
 import { runOpenClawChat } from "./chat.mjs"
@@ -28,21 +28,48 @@ const PDF_MIN = Buffer.from(
   "utf8",
 )
 
-export async function uploadFile({ token, name, buffer, mime, signal }) {
+export async function uploadFile({ token, name, buffer, mime, signal, timeoutMs = 60000 }) {
   const form = new FormData()
   form.append("file", new Blob([buffer], { type: mime }), name)
   // ⚠ 必须走宿主注入的 fetch（同 http.mjs）：绕开它的话，需要代理/自签 CA 的机器上
   //   其它请求都通、只有上传挂在 502，任务积分就永远领不到。
-  const response = await httpFetch()(`${AI_API}/upload`, {
-    method: "POST",
-    headers: { authorization: token },
-    body: form,
-    signal,
-  })
-  const text = await response.text()
-  if (!response.ok) throw new TodeskError(`上传失败（HTTP ${response.status}）：${text.slice(0, 200)}`, { status: 502 })
-  const payload = JSON.parse(text)
-  return payload?.data || payload
+  // ⚠ 上传也要有超时：checkin/action 调它时不带 signal，上游卡住会把每日签到挂死。
+  const controller = new AbortController()
+  const onAbort = () => controller.abort(signal?.reason)
+  if (signal) {
+    if (signal.aborted) controller.abort(signal.reason)
+    else signal.addEventListener("abort", onAbort, { once: true })
+  }
+  const timer = setTimeout(() => controller.abort(new Error(`上传超时（${timeoutMs}ms）`)), timeoutMs)
+  try {
+    const response = await httpFetch()(`${AI_API}/upload`, {
+      method: "POST",
+      headers: { authorization: token },
+      body: form,
+      signal: controller.signal,
+    })
+    const text = await response.text()
+    if (!response.ok) throw new TodeskError(`上传失败（HTTP ${response.status}）：${text.slice(0, 200)}`, { status: 502 })
+    let payload = null
+    try {
+      payload = JSON.parse(text)
+    } catch {
+      throw new TodeskError(`上传响应不是 JSON：${text.slice(0, 120)}`, { status: 502 })
+    }
+    // 200 + 业务错误码也要归一：以前直接 return data，上传失败被记成 ok:true 假成功
+    if (payload && typeof payload === "object" && !isSuccessCode(codeOf(payload))) {
+      const msg = messageOf(payload) || `上传返回 code=${codeOf(payload)}`
+      throw new TodeskError(msg, { status: isCreditShortage(msg) ? 402 : 502, code: isCreditShortage(msg) ? "insufficient_quota" : "upstream_error" })
+    }
+    return payload?.data || payload
+  } catch (error) {
+    if (signal?.aborted) throw new TodeskError("上传被取消", { status: 499, code: "aborted" })
+    if (controller.signal.aborted) throw new TodeskError(`上传超时（${timeoutMs}ms）`, { status: 504 })
+    throw error instanceof TodeskError ? error : new TodeskError(`上传失败：${String(error?.message || error)}`, { status: 502 })
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener?.("abort", onAbort)
+  }
 }
 
 export async function ensureConversations({ token, target = 30, maxNew = 40, signal, onProgress }) {
@@ -90,6 +117,9 @@ export async function autoRunAll({
   skipConversationGrind = false,
   skipSignIn = false,
   onProgress,
+  // 定时签到/用量卡按钮路只跑少量对话（积分按输入+输出扣，40 轮全刷太贵也太久）；
+  // CLI 手动跑默认 40 轮把 conversation_30 一次做完。
+  maxConversationTurns = 40,
 } = {}) {
   const report = { daily: null, signIn: null, uploads: null, conversation: null, claims: null, before: 0, after: 0 }
 
@@ -128,7 +158,7 @@ export async function autoRunAll({
     report.conversation = await ensureConversations({
       token,
       target: 30,
-      maxNew: 40,
+      maxNew: maxConversationTurns,
       signal,
       onProgress: (done, total) => onProgress?.(`对话 ${done}/${total}`),
     })

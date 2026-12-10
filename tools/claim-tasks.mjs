@@ -4,6 +4,7 @@
 //   node tools/claim-tasks.mjs --daily      # 只领每日积分 + 签到
 
 import { readFromClientDisk } from "../src/client.mjs"
+import { maskToken } from "../src/credential.mjs"
 import { claimAllTasks, claimDaily, claimSignIn, listTasks } from "../src/tasks.mjs"
 
 const found = readFromClientDisk()
@@ -11,7 +12,7 @@ if (!found.token) {
   console.log("✗ 没读到客户端登录态：先在 ToDesk AI 客户端里登录，再跑这个脚本")
   process.exit(1)
 }
-console.log(`✓ 从 ${found.source} 读到令牌（${found.token.slice(0, 20)}…）`)
+console.log(`✓ 从 ${found.source} 读到令牌（${maskToken(found.token)}）`)
 
 const token = found.token
 

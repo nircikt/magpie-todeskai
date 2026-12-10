@@ -4,6 +4,7 @@
 //   node tools/auto-points.mjs --signin     # 只签到 + 每日积分
 
 import { readFromClientDisk } from "../src/client.mjs"
+import { maskToken } from "../src/credential.mjs"
 import { autoRunAll } from "../src/automation.mjs"
 import { claimDaily, claimSignIn } from "../src/tasks.mjs"
 
@@ -12,7 +13,7 @@ if (!found.token) {
   console.log("✗ 没读到客户端登录态：先在 ToDesk AI 客户端里登录")
   process.exit(1)
 }
-console.log(`✓ 读到令牌（${found.token.slice(0, 20)}…）`)
+console.log(`✓ 读到令牌（${maskToken(found.token)}）`)
 
 const token = found.token
 
@@ -47,7 +48,7 @@ try {
   }
   console.log(`可直接领任务：+${report.claims?.granted || 0} 积分（${report.claims?.claimed || 0} 项）`)
 
-  console.log(`\n任务进度：${report.before} → ${report.after} / 2600`)
+  console.log(`\n任务进度：${report.before} → ${report.after}${Number(report.total) > 0 ? ` / ${report.total}` : ""}`)
   if (report.remainingTasks?.length) {
     console.log("剩余需真人/设备或受限的任务：")
     for (const task of report.remainingTasks) {

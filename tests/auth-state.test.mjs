@@ -34,12 +34,43 @@ test("refresh hook 存在，且令牌未过期时返回空对象（不改动账�
   const plugin = await TodeskPlugin({}, {})
   assert.equal(typeof plugin.auth.refresh, "function")
 
-  // 客户端磁盘读不到 + refresh 端点回 200012（未过期）→ 应返回 {}
-  globalThis.fetch = async () =>
-    new Response(JSON.stringify({ code: 200012, msg: "Access token has not expired yet" }), { status: 200 })
+  // 路①校验失败（/user/get 401）+ refresh 端点回 200012（未过期）→ 应返回 {}
+  // （/user/get 故意回 401：本机若有客户端磁盘令牌，路①也会校验失败落到路②，测试与环境无关）
+  globalThis.fetch = async (url) => {
+    const path = String(url).replace(/^https?:\/\/[^/]+/, "")
+    if (path === "/aiApi/user/get") {
+      return new Response(JSON.stringify({ code: 200007, msg: "expired" }), { status: 401 })
+    }
+    return new Response(JSON.stringify({ code: 200012, msg: "Access token has not expired yet" }), { status: 200 })
+  }
   try {
     const result = await plugin.auth.refresh({ key: TOKEN, access: TOKEN, refresh: "refresh-token-value", metadata: {} })
     assert.deepEqual(result, {})
+  } finally {
+    delete globalThis.fetch
+  }
+})
+
+test("refresh 路①：客户端磁盘令牌更新时直接跟随（漏 import 会让这条路静默死掉）", async (t) => {
+  const { readFromClientDisk } = await import("../src/client.mjs")
+  const disk = readFromClientDisk()
+  if (!disk.token || disk.token === TOKEN) {
+    t.skip("本机没有客户端磁盘登录态，路①无法实测")
+    return
+  }
+  const plugin = await TodeskPlugin({}, {})
+  globalThis.fetch = async (url) => {
+    const path = String(url).replace(/^https?:\/\/[^/]+/, "")
+    if (path === "/aiApi/user/get") {
+      return new Response(JSON.stringify({ code: 0, data: { nickname: "D", uid: "u9" } }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ code: 200012, msg: "not expired" }), { status: 200 })
+  }
+  try {
+    const result = await plugin.auth.refresh({ key: TOKEN, access: TOKEN, refresh: "r", metadata: {} })
+    assert.equal(result.access, disk.token, "应跟随客户端磁盘里的新令牌")
+    assert.equal(result.key, disk.token)
+    assert.equal(result.metadata.state, "verified")
   } finally {
     delete globalThis.fetch
   }

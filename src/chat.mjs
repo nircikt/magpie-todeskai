@@ -13,8 +13,9 @@
 // 这里把 OpenAI 兼容请求转成上述链路，把 chat 增量吐给调用方。
 
 import { readFileSync } from "node:fs"
+import { createHash } from "node:crypto"
 
-import { TodeskError } from "./errors.mjs"
+import { TodeskError, isAuthMessage, isRateLimitMessage } from "./errors.mjs"
 import { isCreditShortage } from "./http.mjs"
 import { upstreamIdOf } from "./models.mjs"
 
@@ -100,15 +101,29 @@ export function sessionKeyFor(model = "", sessionId = "") {
 const SESSION_TTL_MS = 30 * 60_000
 const sessionKeys = new Map()
 
-export function rememberSessionKey(id, key) {
+// ⚠ 缓存键必须带账号指纹：多账号共用同一个 body.user/conversation_id 时，
+//   不带指纹会让账号 B 拿着账号 A 的 agent:<uidA>:… 会话键发 chat.send（串会话/被拒）。
+function cacheKeyOf(id, token) {
   const clean = String(id || "")
+  if (!clean) return ""
+  const fingerprint = createHash("sha256").update(String(token || "")).digest("hex").slice(0, 12)
+  return `${fingerprint}:${clean}`
+}
+
+export function rememberSessionKey(id, key, token = "") {
+  const clean = cacheKeyOf(id, token)
   if (!clean || !key) return ""
+  // 无界 Map 会随会话数一直涨：留最近 200 条足够复用，旧的淘汰
+  if (sessionKeys.size >= 200) {
+    const oldest = sessionKeys.keys().next().value
+    sessionKeys.delete(oldest)
+  }
   sessionKeys.set(clean, { key: String(key), at: Date.now() })
   return String(key)
 }
 
-export function cachedSessionKey(id) {
-  const clean = String(id || "")
+export function cachedSessionKey(id, token = "") {
+  const clean = cacheKeyOf(id, token)
   if (!clean) return ""
   const hit = sessionKeys.get(clean)
   if (!hit) return ""
@@ -204,8 +219,11 @@ export async function runOpenClawChat({
     let sessionKey = ""
     let chatText = ""
     let agentText = ""
-    // 已经交给 reasoning_content 的思考文本：final 帧里再出现同一段就不再推一遍
-    let reasoningSeen = ""
+    // 已经推给客户端的正文 / 思考：按「累计前缀」去重，不用子串匹配
+    // （includes 会把思考流里合法重复的短语吞掉；单向守卫会让 agent→chat 同段推两遍）
+    let emitted = ""
+    let reasoningEmitted = ""
+    let thinkingTotal = ""
     let useChatStream = false
     let lastActivity = Date.now()
     let runStarted = false
@@ -242,11 +260,11 @@ export async function runOpenClawChat({
       reject(wrapped)
     }
 
-    const succeed = () => {
+    const succeed = (truncated = false) => {
       if (settled) return
       const text = (useChatStream ? chatText : agentText) || agentText || chatText
       cleanup()
-      resolve({ text, sessionKey })
+      resolve({ text, sessionKey, truncated })
     }
 
     const onAbort = () => fail(abortError())
@@ -268,56 +286,102 @@ export async function runOpenClawChat({
 
     const send = (method, params = {}) => {
       const id = nextId(method.replace(/\./g, "-"))
-      socket.send(JSON.stringify({ type: "req", id, method, params }))
       return new Promise((resolveFrame, rejectFrame) => {
+        // 先登记再发：send 抛错（socket 已关）时也要 reject，不能让 await 挂到超时
         pending.set(id, { resolve: resolveFrame, reject: rejectFrame, method })
+        try {
+          socket.send(JSON.stringify({ type: "req", id, method, params }))
+        } catch (error) {
+          pending.delete(id)
+          rejectFrame(error)
+        }
       })
     }
 
-    const emit = (delta) => {
-      if (!delta) return
+    // 正文按「累计全文」推：只发比已推部分多出来的尾巴（前缀对齐），
+    // 两条流（chat / agent）同段文字不会推两遍，一条断了另一条还能补尾。
+    const pushText = (full) => {
+      if (!full) return
       lastActivity = Date.now()
-      if (typeof onDelta === "function") onDelta(delta)
+      if (full === emitted) return
+      if (full.startsWith(emitted)) {
+        const piece = full.slice(emitted.length)
+        emitted = full
+        if (piece && typeof onDelta === "function") onDelta(piece)
+        return
+      }
+      // 分叉（罕见）：以新流全文为准，整段补发，宁可重复不可丢
+      emitted = full
+      if (typeof onDelta === "function") onDelta(full)
     }
+
+    // 思考同理：累计前缀去重；final 帧带全文时不会重推
+    const pushReasoning = (full) => {
+      if (!full || full === reasoningEmitted) return
+      if (full.startsWith(reasoningEmitted)) {
+        const piece = full.slice(reasoningEmitted.length)
+        reasoningEmitted = full
+        if (piece && typeof onReasoning === "function") onReasoning(piece)
+        return
+      }
+      reasoningEmitted = full
+      if (typeof onReasoning === "function") onReasoning(full)
+    }
+
+    const statusOfGatewayError = (text) =>
+      isCreditShortage(text) ? 402 : isAuthMessage(text) ? 401 : isRateLimitMessage(text) ? 429 : 502
+    const codeOfGatewayError = (text, fallback) =>
+      isCreditShortage(text)
+        ? "insufficient_quota"
+        : isAuthMessage(text)
+          ? "SESSION_EXPIRED"
+          : isRateLimitMessage(text)
+            ? "rate_limit_error"
+            : fallback
 
     const handleChatEvent = (payload) => {
       if (!payload || typeof payload !== "object") return
       const keyOfEvent = payload.sessionKey
       if (sessionKey && keyOfEvent && keyOfEvent !== sessionKey) return
-      lastActivity = Date.now()
 
       const state = String(payload.state || "")
       const { text: eventText, thinking } = textOfChatEvent(payload)
       const delta = eventText
-
-      // 思考块单独走 reasoning_content：不混进正文，也不丢
-      const pushReasoning = (text) => {
-        if (!text) return
-        if (reasoningSeen.includes(text)) return
-        reasoningSeen += text
-        if (typeof onReasoning === "function") onReasoning(text)
-      }
+      // 空帧不续看门狗：只有真内容/真状态才算活动
+      if (state || delta || thinking) lastActivity = Date.now()
 
       if (state === "delta" || (!state && delta)) {
         useChatStream = true
         chatText += delta
-        emit(delta)
-        pushReasoning(thinking)
+        pushText(chatText)
+        if (thinking) {
+          thinkingTotal += thinking
+          pushReasoning(thinkingTotal)
+        }
         return
       }
       if (state === "final") {
-        // 最后一条可能带完整文本；只要任一流已经出过字就不再重复
-        if (!chatText && !agentText && delta) {
-          chatText = delta
-          emit(delta)
+        // 最后一条可能带完整文本；pushText 只补已推前缀之外的尾巴
+        if (delta) {
+          if (useChatStream) {
+            chatText = delta
+            pushText(chatText)
+          } else {
+            agentText = delta.startsWith(agentText) ? delta : agentText || delta
+            pushText(agentText)
+          }
         }
-        pushReasoning(thinking)
+        if (thinking) {
+          if (thinking.length > thinkingTotal.length && thinking.startsWith(thinkingTotal)) thinkingTotal = thinking
+          pushReasoning(thinkingTotal || thinking)
+        }
         runStarted = false
-        succeed()
+        succeed(false)
         return
       }
       if (state === "error" || state === "aborted") {
-        fail(new TodeskError(payload.errorMessage || payload.error || (state === "aborted" ? "上游中止了这一轮" : "上游返回错误"), { status: 502 }))
+        const text = payload.errorMessage || payload.error || (state === "aborted" ? "上游中止了这一轮" : "上游返回错误")
+        fail(new TodeskError(text, { status: statusOfGatewayError(text), code: codeOfGatewayError(text, "upstream_error") }))
       }
     }
 
@@ -328,24 +392,27 @@ export async function runOpenClawChat({
       if (stream && stream !== "assistant") return
       const keyOfEvent = payload.sessionKey || data.sessionKey
       if (sessionKey && keyOfEvent && keyOfEvent !== sessionKey) return
-      lastActivity = Date.now()
       const delta = typeof data.delta === "string" ? data.delta : ""
       if (!delta) return
-      if (chatText) return // chat 流已经在出字，agent 流只兜底
+      lastActivity = Date.now()
+      if (/think/i.test(String(data.kind || ""))) {
+        thinkingTotal += delta
+        pushReasoning(thinkingTotal)
+        return
+      }
       agentText += delta
-      if (typeof onReasoning === "function" && /think/i.test(String(data.kind || ""))) onReasoning(delta)
-      else emit(delta)
+      pushText(agentText)
     }
 
     const startTurn = async () => {
-      // 命中缓存就跳过 sessions.create（省一次 RPC + 不再堆孤儿会话）
-      const cached = cachedSessionKey(sessionId)
+      // 命中缓存就跳过 sessions.create（省一次 RPC + 不再堆孤儿会话）；键带账号指纹
+      const cached = cachedSessionKey(sessionId, token)
       if (cached) {
         sessionKey = cached
       } else {
         const created = await send("sessions.create", { key: sessionKeyFor(upstreamModel, sessionId) })
         sessionKey = created?.sessionKey || created?.key || ""
-        rememberSessionKey(sessionId, sessionKey)
+        rememberSessionKey(sessionId, sessionKey, token)
       }
 
       const ack = await send("chat.send", {
@@ -357,9 +424,10 @@ export async function runOpenClawChat({
       runStarted = true
       lastActivity = Date.now()
       if (ack?.runStarted === false && ack?.runError) {
-        throw new TodeskError(String(ack.runError), {
-          status: isCreditShortage(ack.runError) ? 402 : 502,
-          code: isCreditShortage(ack.runError) ? "insufficient_quota" : "upstream_error",
+        const text = String(ack.runError)
+        throw new TodeskError(text, {
+          status: statusOfGatewayError(text),
+          code: codeOfGatewayError(text, "upstream_error"),
         })
       }
     }
@@ -385,89 +453,76 @@ export async function runOpenClawChat({
       }
     }
 
+    // 帧处理只写一份：addEventListener 与 onmessage 两条装配路共用，
+    // 以前 onmessage 那条漏了 402 余额映射和 session.drain，同一网关错误在两种 socket 上形状不同。
+    const handleFrame = (frame) => {
+      if (!frame || typeof frame !== "object") return
+
+      if (frame.type === "event") {
+        const eventName = String(frame.event || "")
+        if (eventName === "connect.challenge") return handshake()
+        if (eventName === "chat") return handleChatEvent(frame.payload)
+        if (eventName === "agent") return handleAgentEvent(frame.payload)
+        if (eventName === "session.drain" || eventName === "socket.drain") {
+          if (runStarted) fail(new TodeskError("会话被重置或删除，本轮已中断", { status: 502 }))
+        }
+        return
+      }
+
+      if (frame.type === "res") {
+        const entry = pending.get(frame.id)
+        if (!entry) return
+        pending.delete(frame.id)
+        if (frame.ok === false || frame.error) {
+          const error = frame.error || {}
+          const text = error.message || `网关拒绝了 ${entry.method}`
+          // 余额不足 → 402（去签到/做任务）；真鉴权失败 → 401（宿主续期/标账号）；其余 502
+          entry.reject(
+            new TodeskError(text, {
+              status: statusOfGatewayError(text),
+              code: String(error.code || codeOfGatewayError(text, "upstream_error")),
+            }),
+          )
+          return
+        }
+        entry.resolve(frame.payload ?? {})
+      }
+    }
+    const parseAndHandle = (data) => {
+      let frame
+      try {
+        frame = JSON.parse(String(data ?? ""))
+      } catch {
+        return
+      }
+      handleFrame(frame)
+    }
+    const onClose = (event) => {
+      if (settled) return
+      // 出过字但没收到 final：是截断的半截回答，标 truncated 让上层 finish_reason=length，
+      // 不能伪装成 stop 的完整回答
+      if (runStarted && (chatText || agentText)) return succeed(true)
+      fail(new TodeskError(`网关主动断开（code=${event?.code ?? "?"}${event?.reason ? `, ${event.reason}` : ""}）`, { status: 502, retryable: true }))
+    }
+    const onError = (event) => {
+      fail(new TodeskError(`网关连接出错：${event?.message || event?.error?.message || "WebSocket error"}`, { status: 502, retryable: true }))
+    }
+    const onOpen = () => {
+      lastActivity = Date.now()
+      // 少数网关不发 challenge，兜底
+      timers.push(setTimeout(() => handshake(), 1200))
+    }
+
     if (typeof socket.addEventListener === "function") {
-      socket.addEventListener("message", (event) => {
-        let frame
-        try {
-          frame = JSON.parse(String(event?.data ?? ""))
-        } catch {
-          return
-        }
-        if (!frame || typeof frame !== "object") return
-
-        if (frame.type === "event") {
-          const eventName = String(frame.event || "")
-          if (eventName === "connect.challenge") return handshake()
-          if (eventName === "chat") return handleChatEvent(frame.payload)
-          if (eventName === "agent") return handleAgentEvent(frame.payload)
-          if (eventName === "session.drain" || eventName === "socket.drain") {
-            if (runStarted) fail(new TodeskError("会话被重置或删除，本轮已中断", { status: 502 }))
-          }
-          return
-        }
-
-        if (frame.type === "res") {
-          const entry = pending.get(frame.id)
-          if (!entry) return
-          pending.delete(frame.id)
-          if (frame.ok === false || frame.error) {
-            const error = frame.error || {}
-            const text = error.message || `网关拒绝了 ${entry.method}`
-            // 余额不足不是账号失效、也不是上游故障：给 402，让上层显示「去签到/做任务」
-            entry.reject(
-              new TodeskError(text, {
-                status: isCreditShortage(text) ? 402 : 502,
-                code: String(error.code || (isCreditShortage(text) ? "insufficient_quota" : "upstream_error")),
-              }),
-            )
-            return
-          }
-          entry.resolve(frame.payload ?? {})
-        }
-      })
-      socket.addEventListener("error", (event) => {
-        fail(new TodeskError(`网关连接出错：${event?.message || event?.error?.message || "WebSocket error"}`, { status: 502, retryable: true }))
-      })
-      socket.addEventListener("close", (event) => {
-        if (settled) return
-        if (runStarted && (chatText || agentText)) return succeed()
-        fail(new TodeskError(`网关主动断开（code=${event?.code ?? "?"}${event?.reason ? `, ${event.reason}` : ""}）`, { status: 502, retryable: true }))
-      })
-      socket.addEventListener("open", () => {
-        lastActivity = Date.now()
-        // 少数网关不发 challenge，兜底
-        timers.push(setTimeout(() => handshake(), 1200))
-      })
+      socket.addEventListener("message", (event) => parseAndHandle(event?.data))
+      socket.addEventListener("error", onError)
+      socket.addEventListener("close", onClose)
+      socket.addEventListener("open", onOpen)
     } else {
-      socket.onmessage = (event) => {
-        let frame
-        try {
-          frame = JSON.parse(String(event?.data ?? ""))
-        } catch {
-          return
-        }
-        if (frame?.type === "event" && frame.event === "connect.challenge") return handshake()
-        if (frame?.type === "event" && frame.event === "chat") return handleChatEvent(frame.payload)
-        if (frame?.type === "event" && frame.event === "agent") return handleAgentEvent(frame.payload)
-        if (frame?.type === "res") {
-          const entry = pending.get(frame.id)
-          if (!entry) return
-          pending.delete(frame.id)
-          frame.ok === false || frame.error
-            ? entry.reject(new TodeskError(frame.error?.message || `网关拒绝了 ${entry.method}`, { status: 502 }))
-            : entry.resolve(frame.payload ?? {})
-        }
-      }
-      socket.onerror = () => fail(new TodeskError("网关连接出错", { status: 502, retryable: true }))
-      socket.onclose = () => {
-        if (settled) return
-        if (runStarted && (chatText || agentText)) return succeed()
-        fail(new TodeskError("网关主动断开", { status: 502, retryable: true }))
-      }
-      socket.onopen = () => {
-        lastActivity = Date.now()
-        timers.push(setTimeout(() => handshake(), 1200))
-      }
+      socket.onmessage = (event) => parseAndHandle(event?.data)
+      socket.onerror = onError
+      socket.onclose = onClose
+      socket.onopen = onOpen
     }
   })
 }

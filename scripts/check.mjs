@@ -72,6 +72,7 @@ const walk = (dir, out = []) => {
 const files = walk(root)
 const LOCAL_PATH = /[A-Za-z]:\\\\Users\\\\|[A-Za-z]:\\Users\\|D:\\\\DSH|D:\\DSH/
 const TOKEN_LIKE = /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/
+const hygieneBefore = problems.length
 let scanned = 0
 for (const file of files) {
   const rel = file.replace(root, ".").replace(/\\/g, "/")
@@ -82,7 +83,18 @@ for (const file of files) {
   if (strict && LOCAL_PATH.test(text)) problems.push(`本机绝对路径：${rel}`)
   if (strict && TOKEN_LIKE.test(text)) problems.push(`疑似真令牌：${rel}`)
 }
-ok(true, `扫描 ${scanned} 个文件，源码无本机路径 / 真令牌`)
+ok(problems.length === hygieneBefore, `扫描 ${scanned} 个文件，源码无本机路径 / 真令牌`)
+
+// 装配完整性：refresh 路①依赖 readFromClientDisk，漏 import 会被 try/catch 吞成静默失效
+const indexText = readFileSync(join(root, "index.mjs"), "utf8")
+ok(
+  /import\s*\{[^}]*\breadFromClientDisk\b[^}]*\}\s*from\s*"\.\/src\/client\.mjs"/.test(indexText),
+  "index.mjs 已 import readFromClientDisk（refresh 路①不会静默死掉）",
+)
+ok(
+  !/response\.text\(\)\.catch\(\(\)\s*=>\s*""\)/.test(readFileSync(join(root, "src", "http.mjs"), "utf8")),
+  "http.mjs 不再把 body 读失败吞成空字符串假成功",
+)
 
 // ---------- 输出 ----------
 for (const line of oks) console.log(`✓ ${line}`)

@@ -41,17 +41,38 @@ export function normalizeCredential(rawInput) {
       if (typeof token === "string" && token.trim()) {
         return accepted(token.trim(), refreshToken ? String(refreshToken) : "")
       }
+      // 解析成功却没有 token 字段：整段 JSON 不是令牌，别落到裸文本路照收
+      return { ok: false, message: "这段 JSON 里没有 token / access_token 字段：粘带令牌的那一段" }
     } catch {
       // 继续按纯文本处理
     }
   }
 
   // 2) query string：token=…&refresh_token=…
+  // ⚠ 不用 URLSearchParams：它把 base64 里的 "+" 解成空格，令牌当场废掉（401 → 账号标退出）。
   if (/[?&]?token=/.test(pastedText) && pastedText.includes("=")) {
-    const params = new URLSearchParams(pastedText.replace(/^[^?]*\?/, ""))
-    const token = params.get("token") || params.get("access_token")
-    const refreshToken = params.get("refresh_token") || ""
-    if (token) return accepted(token.trim(), refreshToken)
+    const pairs = new Map()
+    for (const piece of pastedText.replace(/^[^?]*\?/, "").split("&")) {
+      const eq = piece.indexOf("=")
+      if (eq <= 0) continue
+      try {
+        pairs.set(decodeURIComponent(piece.slice(0, eq)), decodeURIComponent(piece.slice(eq + 1)))
+      } catch {
+        pairs.set(piece.slice(0, eq), piece.slice(eq + 1))
+      }
+    }
+    const token = pairs.get("token") || pairs.get("access_token") || ""
+    const refreshToken = pairs.get("refresh_token") || ""
+    if (token) {
+      if (/\s/.test(token)) {
+        return { ok: false, message: "令牌里不该有空格：只粘 token 本身，别把整段请求头或说明文字一起带进来" }
+      }
+      return accepted(token.trim(), refreshToken)
+    }
+    // 只粘了 refresh_token：它不是 access token，拿去打上游必然 401 并把账号标成已退出
+    if (refreshToken) {
+      return { ok: false, message: "这段只有 refresh_token：它不能当访问令牌用，请粘 token / access_token 那一条" }
+    }
   }
 
   // 3) `Authorization: Bearer xxx` 或裸 token

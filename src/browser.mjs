@@ -4,11 +4,14 @@
 // marvis 同款思路：一次性 user-data-dir，不碰日常浏览器；有头窗口，不传自动化标记，
 // `navigator.webdriver` 会保持正常值；窗口关掉后临时 profile 删除。
 
-import { spawn, execFileSync } from "node:child_process"
+import { spawn, execFile } from "node:child_process"
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { promisify } from "node:util"
 import { TodeskError } from "./errors.mjs"
+
+const execFileAsync = promisify(execFile)
 
 export const UC_LOGIN_PAGE = "https://uc.todeskai.com/login"
 
@@ -60,7 +63,12 @@ function tryPaths(paths) {
   return ""
 }
 
-export function findBrowser(env = process.env) {
+// ⚠ 异步 + 缓存：注册表查询以前用 execFileSync（7 个浏览器 × 3 个 hive × 8s 超时），
+//   最坏能把 magpie 事件循环冻住近三分钟（GUI 一起假死）。常见路径命中就根本不查注册表。
+let browserCache = null
+
+export async function findBrowser(env = process.env) {
+  if (browserCache !== null) return browserCache
   const programFiles = env.ProgramFiles || "C:\\Program Files"
   const programFilesX86 = env["ProgramFiles(x86)"] || "C:\\Program Files (x86)"
   const localAppData = env.LOCALAPPDATA || ""
@@ -72,14 +80,23 @@ export function findBrowser(env = process.env) {
     join(programFilesX86, "Microsoft", "Edge", "Application", "msedge.exe"),
     join(programFiles, "Microsoft", "Edge", "Application", "msedge.exe"),
   ]
-  for (const name of CANDIDATE_EXES) {
-    const fromRegistry = registryPath(name)
-    if (fromRegistry) candidates.push(fromRegistry)
+  const common = tryPaths(candidates)
+  if (common) {
+    browserCache = common
+    return common
   }
-  return tryPaths(candidates)
+  for (const name of CANDIDATE_EXES) {
+    const fromRegistry = await registryPath(name)
+    if (fromRegistry) {
+      browserCache = fromRegistry
+      return fromRegistry
+    }
+  }
+  browserCache = ""
+  return ""
 }
 
-function registryPath(exeName) {
+async function registryPath(exeName) {
   const hiveRoots = [
     `HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\${exeName}`,
     `HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\${exeName}`,
@@ -87,13 +104,12 @@ function registryPath(exeName) {
   ]
   for (const hive of hiveRoots) {
     try {
-      const out = execFileSync("reg", ["query", hive, "/ve"], {
+      const { stdout } = await execFileAsync("reg", ["query", hive, "/ve"], {
         encoding: "utf8",
         windowsHide: true,
-        timeout: 8000,
-        stdio: ["ignore", "pipe", "ignore"],
+        timeout: 4000,
       })
-      const match = /REG_SZ\s+(\S.*)/.exec(out)
+      const match = /REG_SZ\s+(\S.*)/.exec(stdout)
       if (match && existsSync(match[1].trim())) return match[1].trim()
     } catch {
       // 继续下一个 hive
@@ -171,6 +187,14 @@ export async function connectCdp(wsUrl) {
   })
 
   const pending = new Map()
+  // ⚠ socket 关闭/出错必须 reject 所有 pending：否则用户中途关窗口时
+  //   poll 里的 await cdp.send 永不返回，timeoutMs 检查走不到，登录 callback 假死。
+  const rejectAll = (error) => {
+    for (const entry of pending.values()) entry.reject(error)
+    pending.clear()
+  }
+  socket.addEventListener("close", () => rejectAll(new Error("CDP 连接已关闭")))
+  socket.addEventListener("error", () => rejectAll(new Error("CDP 连接出错")))
   socket.addEventListener("message", (event) => {
     let frame
     try {
@@ -182,6 +206,7 @@ export async function connectCdp(wsUrl) {
       const entry = pending.get(frame.id)
       if (!entry) return
       pending.delete(frame.id)
+      clearTimeout(entry.timer)
       if (frame.error) entry.reject(new Error(frame.error.message || "CDP 调用失败"))
       else entry.resolve(frame.result || {})
     }
@@ -192,7 +217,12 @@ export async function connectCdp(wsUrl) {
       const id = ++cdpSeq
       socket.send(JSON.stringify({ id, method, params }))
       return new Promise((resolve, reject) => {
-        pending.set(id, { resolve, reject })
+        // 每调用自带超时：页面崩溃/跳转时 evaluate 可能永不回应
+        const timer = setTimeout(() => {
+          pending.delete(id)
+          reject(new Error(`CDP ${method} 超时（15s）`))
+        }, 15000)
+        pending.set(id, { resolve, reject, timer })
       })
     },
     close() {

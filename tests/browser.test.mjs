@@ -63,8 +63,8 @@ test("findPageTarget 挑 page target，并优先 uc.todeskai.com", async () => {
   }
 })
 
-test("findBrowser 返回字符串（有浏览器就是路径，没有就是空串）", () => {
-  assert.equal(typeof findBrowser(), "string")
+test("findBrowser 返回字符串（有浏览器就是路径，没有就是空串）", async () => {
+  assert.equal(typeof (await findBrowser()), "string")
 })
 
 test("launchArguments 强制直连绕过全局代理（magpie 环境必需）", () => {

@@ -30,12 +30,18 @@ export function optionsOf(options) {
     const parsed = Number(value)
     return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
   }
-  const maxHistoryRaw = Number(raw.maxHistory)
+  const maxHistoryRaw = raw.maxHistory
+  // ⚠ 空串/null/undefined 回落默认 6：Number("")===0 会把「宿主没给值」当成「用户要 0 轮历史」，
+  //   模型静默失忆。只有显式数字 0 才表示不带历史。
+  const maxHistoryGiven = maxHistoryRaw !== "" && maxHistoryRaw !== null && maxHistoryRaw !== undefined
   return {
     chatMode: raw.chatMode === "off" ? "off" : "openclaw",
     requestTimeoutMs: positive(raw.requestTimeoutMs, 180000),
     idleTimeoutMs: positive(raw.idleTimeoutMs, 90000),
-    maxHistory: Number.isFinite(maxHistoryRaw) && maxHistoryRaw >= 0 ? Math.floor(maxHistoryRaw) : 6,
+    maxHistory:
+      maxHistoryGiven && Number.isFinite(Number(maxHistoryRaw)) && Number(maxHistoryRaw) >= 0
+        ? Math.floor(Number(maxHistoryRaw))
+        : 6,
     autoDailySignin: flagOf(raw.auto_daily_signin, true),
     autoTasks: flagOf(raw.auto_tasks, false),
   }

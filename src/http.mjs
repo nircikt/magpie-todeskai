@@ -69,11 +69,20 @@ export async function request(base, path, { token, method = "GET", body, query, 
     })
     // ⚠ 读 body 也要在超时保护里：上游偶发「回了响应头然后卡住」，
     //   以前 timer 在 finally 就清了，卡住的 body 会一直挂着不返回。
-    text = await response.text().catch(() => "")
+    //   读失败更不能吞成 ""：那会让 200+空 body 被当成功（登录校验拿到 null user 也报 verified）。
+    text = await response.text()
   } catch (networkError) {
+    // 调用方主动取消 → 499，绝不重试；本地超时 → 504，也不重试（POST 重发=双倍计费）；
+    // 只有 GET 的连接层错误才标 retryable（契约：重试只给 GET 一次）。
+    if (signal?.aborted) {
+      throw new TodeskError("请求被取消", { status: 499, code: "aborted" })
+    }
+    if (controller.signal.aborted) {
+      throw new TodeskError(`请求超时（${timeoutMs}ms）：${url.host} 没读完响应体`, { status: 504, code: "upstream_error" })
+    }
     throw new TodeskError(`连不上 ${url.host}：${networkError?.message || networkError}`, {
       status: 502,
-      retryable: true,
+      retryable: method === "GET",
     })
   } finally {
     clearTimeout(timer)
@@ -87,7 +96,7 @@ export async function request(base, path, { token, method = "GET", body, query, 
     payload = null
   }
 
-  if (response.status === 401 || response.status === 403) {
+  if (response.status === 401) {
     throw new TodeskError(
       messageOf(payload) || "令牌不被接受：重新登录 ToDesk AI 客户端，复制一条新的访问令牌",
       { status: 401, code: "SESSION_EXPIRED" },
@@ -95,9 +104,32 @@ export async function request(base, path, { token, method = "GET", body, query, 
   }
   if (!response.ok) {
     const code = codeOf(payload)
+    // 4xx 原样透传（403 权限/模型级、404 模型不存在、402 余额）：折成 502 会让网关
+    // 把「该搁置模型/该去充值」当成服务器故障去重试换号；403 折成 401 会误标账号退出。
+    const status = response.status >= 500 ? 502 : response.status
+    // 429 错误体带「余额不足/额度不足」命中词：网关据此走 failCredit 秒透，
+    // 而不是按 failRate 指数 again 重试把限流打成雪崩（retry-after 由 errors.mjs 补）。
+    const upstreamMessage = messageOf(payload) || `HTTP ${response.status} ${response.statusText || ""}`.trim()
+    const message = status === 429 ? `${upstreamMessage}（若持续限流请检查积分：余额不足/额度不足时先签到或做任务）` : upstreamMessage
     throw new TodeskError(
-      messageOf(payload) || `HTTP ${response.status} ${response.statusText || ""}`.trim(),
-      { status: response.status === 429 ? 429 : 502, code: response.status === 429 ? "rate_limit_error" : "upstream_error", retryable: response.status >= 500 || response.status === 429 },
+      message,
+      {
+        status,
+        code:
+          status === 429
+            ? "rate_limit_error"
+            : status === 402
+              ? "insufficient_quota"
+              : status === 403
+                ? "forbidden"
+                : status === 404
+                  ? "model_not_found"
+                  : status === 400 || status === 422
+                    ? "invalid_request_error"
+                    : "upstream_error",
+        retryable: method === "GET" && (response.status >= 500 || response.status === 429),
+        business: code === null ? "" : String(code),
+      },
     )
   }
 
