@@ -33,7 +33,7 @@
 - **所有模型都谎报 `capabilities.toolcall: true`**：上游 `chat.send` **拒收 tools**——实测
   `INVALID_REQUEST: at root: unexpected property 'tools'`。宿主以为模型支持工具，把 tools 发过来，插件默默丢掉，
   agent 以为自己有工具白烧 token。已改 `tool_call:false` + `capabilities.toolcall:false`，并在 check/单测里钉死
-- **删掉 `variants`（low/medium/high 思考强度）**：上游没有这个开关，写了只是让 UI 选一个不起作用的东西
+- **删掉 `variants`（low/medium/high 思考强度）**：上游没有这个开关。⚠ 网关 `/v1/models` 仍会按 `@ai-sdk/openai-compatible` 适配器默认值回 `tool_call:true`/`reasoning_levels`/`context_length:1000000`，那是宿主兜底，插件改不动（见 docs/AUDIT.md §八）
 - **图标改内联 SVG**：`package.json` 的 `magpie.icon` 直接当 `auth.icon`，离线不裂图，读不到才退回官网 favicon
 - `composePrompt` 的注释还在说「网关侧会话本身保留上下文」——实测是反的（复用 sessionKey 时模型回 «This is a fresh session»），已改
 - 新增 `docs/AUDIT.md`：按 `dsh-plugin-dev` 逐条对表 + 全部实测数据（延迟/积分/协议）

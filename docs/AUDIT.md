@@ -59,9 +59,10 @@
 
 ### P0-4 所有模型都声明 `toolcall: true`，但上游根本没有工具调用
 
-- 现象：宿主以为模型支持工具，把 `tools` 发过来，插件默默丢掉 → agent 以为自己有工具，白烧 token；UI 还显示一个「思考强度」选择器（`variants`），而它不起任何作用
+- 现象：插件声明支持工具，而 `chat.send` 根本不收 `tools`；`variants`（low/medium/high 思考强度）也一样是空头承诺
 - 证据（本次实测）：`chat.send` 带 `tools` → `{"ok":false,"error":{"code":"INVALID_REQUEST","message":"invalid chat.send params: at root: unexpected property 'tools'"}}`；`final` 帧只有 `runId,sessionKey,seq,state,message`，没有 model/usage 字段
 - 修法：`tool_call: false` + `capabilities.toolcall: false`，删掉 `variants`；`check.mjs`/单测钉死这三条，防止后人「顺手打开」
+- ⚠ **残留**：网关 `/v1/models` 里仍然回 `tool_call: true`、`reasoning_levels:[low,medium,high]`、`context_length: 1000000`——这是 **magpie 自己按 `@ai-sdk/openai-compatible` 适配器给的默认值**，不是插件说的（见 §八）
 
 ### P1-1 会话复用是空转
 
@@ -178,3 +179,19 @@ cd 'D:\DSH NEXT\Harness\workspace\default-workspace\magpie-todeskai'
 magpie quota refresh todeskai
 magpie providers | Select-String ToDesk
 ```
+
+---
+
+## 八、宿主侧默认值（插件改不动，但必须知道）
+
+`GET /v1/models`（网关）里 `todeskai/*` 每条都带着这些**插件没写过**的字段：
+
+| 字段 | 网关给的 | 真相 |
+|---|---|---|
+| `tool_call` | `true` | 上游没有工具调用（§三 P0-4）。magpie 按 `api.npm = @ai-sdk/openai-compatible` 判定，插件的 `capabilities.toolcall:false` 在目录出口被覆盖 |
+| `reasoning_levels` | `low/medium/high` | 上游没有思考强度参数，`chat.send` 会拒收未知字段 |
+| `context_length` / `max_input_tokens` | `1000000` | 上游不公开上下文长度；插件按约定填 `limit.context: 0`，宿主把 0 当「未知」补成 1M |
+| `pricing` | 每百万 token 级的小数 | 插件 `cost` 全 0（ToDesk 按积分计费，不是美元），宿主仍按适配器默认价填了一份 |
+
+结论：**这四项不是插件能修的**，是 magpie 给所有 openai-compatible 提供者的兜底。要正确只能等上游公开上下文长度 / 工具协议。
+实际影响：agent 会以为能收 1M 上下文、能用工具；后者因为插件把 `tools` 丢掉，表现为「模型不调工具」，不会报错。
