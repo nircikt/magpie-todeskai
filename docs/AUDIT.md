@@ -411,3 +411,47 @@ P3：automation 401 早停；browser-probe spawn error 未接 + profile 泄漏�
 & $node scripts\check.mjs   # 114 通过 / 0 失败
 & $node tools\smoke.mjs     # 11/11 通过
 ```
+
+## 十四、第六轮全面自检（0.16.0，2026-12-11）
+
+方法与前几轮一致：两路**独立只读**审查子代理（`audit6-auth` 鉴权/续期/登录链路、`audit6-stream` 流式/WS/用量/浏览器/测试卫生）+ lead 逐行复核 + 本地替身探针。两路审查对仓库零写入；确认的 bug 逐个修复并配回归测试，疑而未证的机制一并加固后仍如实记入 14.4。
+
+### 14.1 P2 级确认 bug（机制实证）
+
+| 编号 | 问题 | 修复前实证 | 修复后实证 |
+|---|---|---|---|
+| P2-1 | cleanJwt 按解码长度剪签名，HS384/ES384/ES512（期望字节被 3 整除）在 4k+1 字符处解码长度已=3k 字节 → 永远残留 1 个污染字符；`SIG_BYTES` 缺实测客户端非标准 alg `HSb56`，真令牌从不剪枝 | 构造 HS384 签名 65 字符：解码长度 48 已=期望 → 残留 1 字符 | 按 `Math.ceil(expect*4/3)` 字符数剪：64 字符干净；HSb56 43 字符真宽不误剪（回归测试锁定三算法+HSb56） |
+| P2-3 | `resolveLoginState` 过期链先轮换成功、最终 `verifyToken` 仍带 `allowRefresh:true` → 同链第二次 refresh POST | 替身计数：过期+refreshToken 输入 → refresh POST **2 次** | `refreshAttempted` 标志 → POST **1 次**，新凭据正常落库（回归测试锁定） |
+| P2-4 | WS 路 429 错误体不带「余额不足/额度不足」命中词，HTTP 路有 → 宿主对 WS 限流走 failRate 指数重试 | WS event 429 → `err.message` 无积分提示 | 抽共享 `withCreditHint`，WS 的 event/ack.runError/res 三处统一补（回归测试锁定 message 含命中词且 status=429） |
+
+### 14.2 P3 级确认 bug
+
+- **gap 守卫（P3-1）**：`extractJwtNearKey` 的键↔JWT 间隙若夹别的键名/origin（`://`、`_https`）/≥4 可打印串，那是 tombstone 邻接别站/别键的值，旧逻辑照拾会把别站令牌当 ToDesk。回归：夹 `_https://other.example` 间隙 → 拾不到；合法 trailer 字节 → 正常抠出。
+- **fragment 剥令牌（P3-2 改判）**：`#access_token=JWT?state=s` 被 `replace(/^[^?#]*[?#]/,"")` 整段剥掉丢令牌。fragment 模式只剥开头 `?`，piece 切第一个 `[?#]`。回归：两种 `#access_token=…?…`/`…#…` 形态 token 值完整。
+- **isCreditShortage 英文宽写法（P3-2）**：`Insufficient account balance` 等漏判 → 改 `insufficient\s+(?:\w+\s+){0,2}(credit|balance|quota|funds)`（回归锁定）。
+- **刷对话 429 判序（P3）**：429 文案夹「余额不足」时先判限流停（语义优先），停止原因改「上游限流」。
+- **browser 清理（P3-3）**：成功路径先 CDP `Browser.close` 再 `rmSync` 临时 profile，重试定时器 `unref`。
+- **findBrowser（P3-4）**：探不到浏览器时不再缓存 `""`，后装浏览器无需重载插件。
+- **outerSignal 监听器（P3-6）**：网关入口 abort 转发具名化，`runTurn` 的 `finally` 移除，不再跨请求累积。
+- **测试卫生（P3-8）**：`client-jwt.test.mjs` 内嵌的真实客户端 JWT 与写死本机路径换成形状对齐（HSb56/43 字符签名）的合成令牌 + `LOCALAPPDATA` 拼装路径，仓库不再带真实令牌。
+
+### 14.3 怀疑项收敛（机制已证、真实触发未证，加固后如实记录）
+
+- **pickId 展示名兜底**：目录项缺全部 id 字段时旧逻辑拿 `name`（展示名）当上游 id 发出；上游对未知 id 不拒收、照跑默认模型并扣它的积分。改为宁可不收（回落静态表）。回归：仅带 `display_name/name` 的项不入目录，带 `modelId` 的正常入。
+- **注入 fetch 吞取消死等**：注入 fetch 不认 signal 时超时 Promise 永挂。加超时赛跑兜底：`Promise.race([fetch+text, 吞取消 DOMException])` → 504 落定，输赛跑的 rejection 不产生 unhandledRejection。回归：永不 settle 的注入 fetch 在 timeoutMs 后抛 504，不挂死。
+
+### 14.4 仍留的已知取舍 / 疑点（未再扩大改动）
+
+- preAck 无 runId 的 delta/agent 帧放行靠 final 全文兜底纠正（丢残留比抢答安全，属设计取舍）。
+- `isAuthMessage` 对含 model 上下文的真鉴权文案仍有漏判面；balance.change 无 runId 字段、final 短于流式前缀、刷新用过期 accessToken 作 Authorization、`/refresh_token/ack` 从不调用——机制已证、真实触发未实测，维持文档化。
+- 磁盘跟随路②（客户端自己续期）失败时的重试节奏未加指数退避（上游无重试语义要求，保持原样）。
+
+### 14.5 门禁（0.16.0）
+
+```powershell
+& $node --test              # 188 通过 / 0 失败（第六轮 +10 回归）
+& $node scripts\check.mjs   # 120 通过 / 0 失败（第六轮 +7 断言）
+& $node tools\smoke.mjs     # 11/11 通过
+```
+
+另：全仓扫描无 U+FFFD 乱码残留（本轮修复的两处注释乱码已修正）。

@@ -16,7 +16,7 @@ import { findBrowser, openLoginAndReadToken } from "./src/browser.mjs"
 import { clientLoginAvailable, findClientExecutable, importFromClient, readFromClientDisk, waitForClientToken } from "./src/client.mjs"
 import { accountLabel, isExpired, maskToken, normalizeCredential } from "./src/credential.mjs"
 import { runOpenClawChat, sessionKeyFor, textOfChatEvent } from "./src/chat.mjs"
-import { CODES, errorResponse, isAuthFailure, jsonError, notImplemented, signInRequired, TodeskError } from "./src/errors.mjs"
+import { CODES, errorResponse, isAuthFailure, isAuthMessage, jsonError, notImplemented, signInRequired, TodeskError } from "./src/errors.mjs"
 import { configureHttp } from "./src/http.mjs"
 import { exposedId, fallbackModels, fromAvailableModels, modelListOf, upstreamIdOf } from "./src/models.mjs"
 import { accountLoginToAiApi, parsePastedLogin, resolveLoginState } from "./src/session.mjs"
@@ -198,10 +198,14 @@ function successFromResolved(resolved, via = "") {
     ...(resolved.refreshToken ? { refresh: resolved.refreshToken } : {}),
     accountId: label,
     ...(resolved.user?.uid != null ? { uid: String(resolved.user.uid) } : {}),
+    // JWT 的真实 exp 要给宿主：refreshLead 靠它提前排程续期，缺了只能等 401（第六轮 P1-2）
+    ...(tokenExpiryMs(resolved.token) ? { expires: tokenExpiryMs(resolved.token) } : {}),
     metadata: {
       kind: "todesk-ai-token",
       label,
       state: "verified",
+      // uid 必须进 metadata：磁盘跟随的身份闸读 meta.uid，只放顶层会让路①对所有新登录账号恒拒
+      ...(resolved.user?.uid != null ? { uid: String(resolved.user.uid) } : {}),
       ...(resolved.refreshToken ? { refreshToken: resolved.refreshToken } : {}),
       ...(resolved.note ? { note: resolved.note } : {}),
       ...(via ? { loginVia: via } : {}),
@@ -535,9 +539,10 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
 
             const abortController = new AbortController()
             const outerSignal = init?.signal ?? (reqInput instanceof Request ? reqInput.signal : undefined)
+            const onOuterAbort = () => abortController.abort()
             if (outerSignal) {
               if (outerSignal.aborted) abortController.abort()
-              else outerSignal.addEventListener("abort", () => abortController.abort(), { once: true })
+              else outerSignal.addEventListener("abort", onOuterAbort, { once: true })
             }
 
             // ⚠ 实测：上游 chat.send 对未知模型 id **不拒收**，照跑默认模型并扣默认模型的积分。
@@ -559,18 +564,24 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
             const sessionHint = String(
               body.user || body.conversation_id || body.conversationId || body.session_id || "",
             ).trim()
-            const runTurn = (hooks) =>
-              runOpenClawChat({
-                token,
-                messages: body.messages || [],
-                model: modelId,
-                signal: abortController.signal,
-                timeoutMs: liveSettings.requestTimeoutMs,
-                idleTimeoutMs: liveSettings.idleTimeoutMs,
-                sessionId: sessionHint,
-                maxHistory: liveSettings.maxHistory,
-                ...hooks,
-              })
+            const runTurn = async (hooks) => {
+              try {
+                return await runOpenClawChat({
+                  token,
+                  messages: body.messages || [],
+                  model: modelId,
+                  signal: abortController.signal,
+                  timeoutMs: liveSettings.requestTimeoutMs,
+                  idleTimeoutMs: liveSettings.idleTimeoutMs,
+                  sessionId: sessionHint,
+                  maxHistory: liveSettings.maxHistory,
+                  ...hooks,
+                })
+              } finally {
+                // 外层 signal 可能比请求长命：不移除监听器会跨请求累积闭包（第六轮 P3-6）
+                outerSignal?.removeEventListener?.("abort", onOuterAbort)
+              }
+            }
 
             if (!wantsStream) {
               try {
@@ -736,11 +747,14 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
             // ⚠ 新旧闸必须在 resolveLoginState **之前**：resolve 会消耗 refresh 轮换（不可逆），
             //   先校验再比 exp 会把刚轮换出来的好凭据丢弃，路②再拿已作废的旧 refresh 必 200007 → 账号判死。
             if (shouldFollowDisk(tokenExpiryMs(disk.token), tokenExpiryMs(current))) {
-              const resolved = await resolveLoginState({ token: disk.token, refreshToken: disk.refreshToken })
+              // ⚠ 只验不轮换（allowRefresh:false）：盘令牌过期就放弃路①（客户端会自己续），
+              //   绝不消耗盘上 refresh——轮换不可逆，消耗后丢弃会把客户端自己的续期打死（第六轮 P1-1）。
+              const resolved = await resolveLoginState({ token: disk.token, refreshToken: disk.refreshToken, allowRefresh: false })
               // 身份闸收紧：两边 uid 都已知且相等才跟随；缺任一边就无法排除「客户端登了别的账号」，
               // 宁可不跟随（路②仍能续期），也不把 A 的凭据静默换成 B。
+              // 存量账号 uid 只在顶层：meta.uid 缺失时回退 auth.uid（第六轮 P1-2）。
               const diskUid = resolved.user?.uid != null ? String(resolved.user.uid) : ""
-              const sameAccount = diskFollowDecision({ metaUid: meta.uid, diskUid, diskExp: 0, currentExp: 0 }).sameAccount
+              const sameAccount = diskFollowDecision({ metaUid: meta.uid ?? auth?.uid, diskUid, diskExp: 0, currentExp: 0 }).sameAccount
               if (resolved.ok && sameAccount) {
                 const label = accountLabel(resolved.user) || meta.label
                 return {
@@ -824,9 +838,13 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
           //   会让 magpie 把好账号永久记成「已退出登录」（实测踩过：
           //   一次瞬时失败后 UI 一直显示已退出，但令牌其实一直是好的）。
           const authFailed = isAuthFailure(errorObject)
+          // 200006 = 「access 过期、应续期」，不是终局死亡：标 expired 会让宿主放弃续期救回
+          // （第六轮 P2-1）。终局判定留给 200007/200009/真 401。
+          const renewable = String(errorObject?.business || "") === "200006"
           return {
             error: String(errorObject?.message || errorObject),
-            ...(authFailed ? { signIn: "expired" } : {}),
+            ...(authFailed && !renewable ? { signIn: "expired" } : {}),
+            ...(renewable ? { note: "令牌过期（200006），等待续期钩子换新" } : {}),
           }
         }
       },
@@ -946,12 +964,16 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
           }
 
           if (!notes.length) return { outcome: "inactive", message: "两个自动选项都关闭" }
+          // 鉴权类失败明示「等续期」：否则宿主当天拿同一条死令牌反复重试（第六轮 P2-1）
+          const authHint = notes.some((note) => /失败/.test(note) && isAuthMessage(note))
+            ? "；令牌失效/过期：续期钩子换新后重试"
+            : ""
           return {
             // 部分失败也报 failed：magpie 当天会重试，已领项命中「今日已领」幂等分支无副作用；
             // 以前 claimedCredit>0 就报 claimed，签到真失败也被记成已完成 → 断签不重试。
             outcome: failures > 0 ? "failed" : claimedCredit > 0 ? "claimed" : "done",
             credit: claimedCredit > 0 ? claimedCredit : undefined,
-            message: notes.join("；"),
+            message: notes.join("；") + authHint,
           }
         } catch (error) {
           return { outcome: "failed", message: String(error?.message || error) }

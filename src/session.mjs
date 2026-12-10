@@ -57,7 +57,7 @@ export async function accountLoginToAiApi({ accountToken, refreshToken = "", sig
   }
 }
 
-export async function resolveLoginState({ token, refreshToken, signal } = {}) {
+export async function resolveLoginState({ token, refreshToken, signal, allowRefresh = true } = {}) {
   const rawToken = String(token || "").replace(/^Bearer\s+/i, "").trim()
   if (!rawToken) {
     return { ok: false, error: "没有令牌：这条登录路没拿到任何 token" }
@@ -68,23 +68,29 @@ export async function resolveLoginState({ token, refreshToken, signal } = {}) {
   if (!normalized.ok) return { ok: false, error: normalized.message }
   const credential = { ...normalized.credential, refreshToken: String(refreshToken || normalized.credential.refreshToken) }
 
-  if (isExpired(credential) && credential.refreshToken) {
+  // ⚠ allowRefresh=false：只验不轮换。refresh 轮换不可逆（服务端作废旧 refresh），
+  //   磁盘跟随路拿别账号/过期的盘令牌去轮换会把客户端自己的续期能力打死（第六轮 P1）。
+  let refreshAttempted = false
+  if (allowRefresh && isExpired(credential) && credential.refreshToken) {
+    refreshAttempted = true
     try {
       const swapped = await refreshAccessToken({ accessToken: credential.token, refreshToken: credential.refreshToken, signal })
       const newToken = swapped?.access_token || swapped?.token || swapped?.accessToken || ""
       const newRefresh = swapped?.refresh_token || swapped?.refreshToken || credential.refreshToken
       if (newToken) {
-        return await verifyToken({ token: newToken, refreshToken: newRefresh, signal, note: "（已用 refresh_token 换新）" })
+        return await verifyToken({ token: newToken, refreshToken: newRefresh, signal, note: "（已用 refresh_token 换新）", allowRefresh: false })
       }
     } catch {
       // 换不动就带着原 token 去验，让 /user/get 给出真正的错误
     }
   }
 
-  return verifyToken({ token: credential.token, refreshToken: credential.refreshToken, signal })
+  // 同一条链已经 POST 过 refresh 就不再发第二次（POST 绝不重试：服务端可能已轮换但响应丢失，
+  // 再拿旧 refresh 发一次必 200007，第一次轮换出的新凭据从未落库 → 续期链断，第六轮 P2-3）
+  return verifyToken({ token: credential.token, refreshToken: credential.refreshToken, signal, allowRefresh: allowRefresh && !refreshAttempted })
 }
 
-async function verifyToken({ token, refreshToken, signal, note = "" }) {
+async function verifyToken({ token, refreshToken, signal, note = "", allowRefresh = true }) {
   try {
     const user = await fetchUser({ token, signal })
     // 200 但 body 是 null/非对象：不算校验通过（否则「verified」是假的）
@@ -93,7 +99,7 @@ async function verifyToken({ token, refreshToken, signal, note = "" }) {
     }
     return { ok: true, token, refreshToken: refreshToken || "", user, note }
   } catch (error) {
-    if (error instanceof TodeskError && (error.status === 401 || error.code === "SESSION_EXPIRED") && refreshToken) {
+    if (allowRefresh && error instanceof TodeskError && (error.status === 401 || error.code === "SESSION_EXPIRED") && refreshToken) {
       // 服务端说无效 → 再给 refresh 一次机会（很多场景 access 已死但 refresh 还活着）
       try {
         const swapped = await refreshAccessToken({ accessToken: token, refreshToken, signal })

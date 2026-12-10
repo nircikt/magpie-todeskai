@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.16.0 — 2026-12-11
+
+第六轮全面自检（两路独立只读审查子代理 `audit6-auth` / `audit6-stream` + lead 逐行复核 + 本地替身探针，零付费调用）：修 12 处确认 bug（含 cleanJwt 整除算法残留、磁盘跟随双 POST 打死续期、WS 429 缺积分命中词、tombstone 拾别站令牌、fragment 剥令牌等 P2 与 P3 级），收敛 3 处怀疑项（pickId 展示名兜底、注入 fetch 吞取消死等、目录项缺 id）；新增 10 个回归测试。门禁 188 测试 / 120 契约断言 / 11 冒烟全绿。
+
+### P2（确认 bug）
+
+- **cleanJwt 整除算法残留（P2-1）**：HS384/ES384/ES512 的期望签名字节数被 3 整除，4k+1 字符处解码长度已等于 3k 字节，旧的「解码长度比较」永远残留 1 个污染字符 → 直扫令牌签名段多出尾巴。改按**字符数**剪：`Math.ceil(expect*4/3)`，且只在超宽时剪（不伤假签名/真截断）；`SIG_BYTES` 补实测客户端非标准 alg `HSb56: 32`（否则真令牌永远不剪枝）。
+- **磁盘跟随双 refresh POST（P2-3）**：`resolveLoginState` 过期分支第一次轮换成功后，最终 `verifyToken` 仍带 `allowRefresh:true`，链路会再发第二次 refresh POST——服务端已轮换时第二次必 200007，而第一次轮换出的新凭据从未落库 → 续期链断。加 `refreshAttempted` 标志，同链第二次验只验不轮换（`allowRefresh:false`）。
+- **WS 路 429 缺积分命中词（P2-4）**：HTTP 路 429 会补「余额不足/额度不足」提示网关走 failCredit 秒透；WS 路三处抛错只传原文，命中词缺失会让宿主按 failRate 指数重试把限流打成雪崩。抽共享 `withCreditHint`，WS 的 event 错误 / ack.runError / res 错误三处统一补。
+
+### P3（确认 bug）
+
+- **tombstone 拾别站令牌（P3-1）**：leveldb 直扫在 `ToDesk-Token-AI` 键与 JWT 之间的 gap 里，若夹着另一个键名 / origin（`://`、`_https`）/ 任何 ≥4 的可打印串，那是 tombstone 邻接别站/别键的值，旧逻辑照拾会把别站令牌当 ToDesk。gap 守卫拒绝这类间隙。
+- **credential fragment 剥令牌（P3-2 改判）**：fragment 段 `text.replace(/^[^?#]*[?#]/, "")` 把 `#access_token=JWT?state=s` 整段剥掉丢令牌。fragment 模式只剥开头显式 `?`，piece 只切第一个 `[?#]`，token 值完整保留。
+- **isCreditShortage 英文宽写法不认（P3-2）**：`Insufficient account balance` / `insufficient user quota` 等中间夹修饰词的写法漏判。改 `insufficient\s+(?:\w+\s+){0,2}(credit|balance|quota|funds)`。
+- **刷对话 429 文案夹余额字样判成余额不足（P3）**：429 的语义是限流，即使文案里同时带「余额不足」也先按限流停（停止原因「上游限流」而非「余额不足」）。
+- **browser 成功路径删档前不关 CDP 浏览器（P3-3）**：浏览器探针成功清理时直接 `rmSync` 临时 profile，未先 CDP `Browser.close`，可能留孤儿进程；修后先 close 再删，重试定时器 `unref` 防泄漏。
+- **findBrowser 缓存空结果（P3-4）**：注册表探不到浏览器时缓存 `""`，用户后装浏览器必须重载插件才找得到。空结果不再缓存。
+- **outerSignal 监听器跨请求累积（P3-6）**：网关对话入口给 `init.signal` 加的 abort 转发用 `{once:true}` 但无句柄，请求结束不移除，长跑下闭包累积。改为具名监听器并在 `runTurn` 的 `finally` 移除。
+- **测试内嵌真实客户端令牌 + 写死本机路径（P3-8）**：`client-jwt.test.mjs` 内嵌了真实客户端 JWT 与某台机器的 leveldb 路径。换成形状对齐（HSb56、43 字符签名）的合成令牌，路径改 `LOCALAPPDATA` 拼装。
+
+### 怀疑项收敛（机制已证、真实触发未证，一并加固）
+
+- **pickId 展示名兜底**：目录项缺全部 id 字段时旧逻辑拿 `name`（展示名）当上游 id 发出——上游对未知 id 不拒收、会照跑默认模型并扣它的积分。改为宁可不收（回落静态表），不再用展示名兜底。
+- **注入 fetch 吞取消死等**：宿主注入的 fetch 若不认 signal，超时后 Promise 永远挂住。加超时赛跑兜底（`Promise.race` + 吞取消的 DOMException → 504），fetch 输赛跑后的 rejection 不会成 unhandledRejection。
+
+### 门禁（0.16.0）
+
+- 测试：188 通过 / 0 失败（第六轮新增 10 个：残留 final 抢答、残留 delta 流式污染、HS384/ES384/ES512 字符剪枝、HSb56 不误剪、gap 守卫、fragment 令牌、英文余额写法、WS 429 命中词、双 POST 归零、吞取消 504、目录缺 id 不收）。
+- 契约断言：120 通过 / 0 失败（第六轮新增 7 条：字符剪枝、gap 守卫、fragment 切分、429 先判、双 POST、WS 命中词、路①只验不轮换）。
+- 冒烟：11/11 通过。
+- 残留已知问题见根目录 `KNOWN_ISSUES.md` #167–#169（preAck 残留属设计取舍、上游未知行为）。
+
 ## 0.15.0 — 2026-12-11
 
 第五轮全面自检（两路独立审查子代理 + 逐行复核 + 本地替身探针，零付费调用）：修 23 处确认 bug（含 2 处第四轮回归、1 处 P1 打死账号）、4 处测试假绿/卫生；新增 15 个回归测试（163 测试 / 114 契约断言 / 11 冒烟全绿）。

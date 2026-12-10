@@ -15,7 +15,7 @@
 import { readFileSync } from "node:fs"
 import { createHash } from "node:crypto"
 
-import { TodeskError, isAuthMessage, isModelLevelMessage, isRateLimitMessage } from "./errors.mjs"
+import { TodeskError, isAuthMessage, isModelLevelMessage, isRateLimitMessage, withCreditHint } from "./errors.mjs"
 import { isCreditShortage } from "./http.mjs"
 import { upstreamIdOf } from "./models.mjs"
 
@@ -233,6 +233,9 @@ export async function runOpenClawChat({
     // chat.send→ack 的 RTT 窗口里 runId 还没登记：先缓冲事件，ack 后按归属放行，
     // 否则别轮 final 会在窗口内把本轮 resolve 成别轮答案。
     const preAck = []
+    // 只缓冲「chat.send 已发出」之后的事件：send 之前到达的复用会话残留帧（上一轮迟到的
+    // final/delta，可能不带 runId）不属于本轮，缓冲回放会让残留 final 抢答本轮（第六轮探针实证）。
+    let chatSendIssued = false
     let lastActivity = Date.now()
     let runStarted = false
     let connectStarted = false
@@ -348,6 +351,8 @@ export async function runOpenClawChat({
 
     const statusOfGatewayError = (text) =>
       isCreditShortage(text) ? 402 : isAuthMessage(text) ? 401 : isModelLevelMessage(text) ? 403 : isRateLimitMessage(text) ? 429 : 502
+    // WS 路 429 也要带积分命中词（与 HTTP 路同一份 helper，第六轮 P2-4）
+    const messageOfGatewayError = (text) => (statusOfGatewayError(text) === 429 ? withCreditHint(text) : text)
     const codeOfGatewayError = (text, fallback) =>
       isCreditShortage(text)
         ? "insufficient_quota"
@@ -362,7 +367,7 @@ export async function runOpenClawChat({
     const handleChatEvent = (payload) => {
       if (!payload || typeof payload !== "object") return
       if (!runStarted) {
-        preAck.push(["chat", payload])
+        if (chatSendIssued) preAck.push(["chat", payload])
         return
       }
       const keyOfEvent = payload.sessionKey
@@ -408,14 +413,14 @@ export async function runOpenClawChat({
       }
       if (state === "error" || state === "aborted") {
         const text = payload.errorMessage || payload.error || (state === "aborted" ? "上游中止了这一轮" : "上游返回错误")
-        fail(new TodeskError(text, { status: statusOfGatewayError(text), code: codeOfGatewayError(text, "upstream_error") }))
+        fail(new TodeskError(messageOfGatewayError(text), { status: statusOfGatewayError(text), code: codeOfGatewayError(text, "upstream_error") }))
       }
     }
 
     const handleAgentEvent = (payload) => {
       if (!payload || typeof payload !== "object") return
       if (!runStarted) {
-        preAck.push(["agent", payload])
+        if (chatSendIssued) preAck.push(["agent", payload])
         return
       }
       const data = payload.data || payload
@@ -448,6 +453,7 @@ export async function runOpenClawChat({
         rememberSessionKey(sessionId, sessionKey, token)
       }
 
+      chatSendIssued = true
       const ack = await send("chat.send", {
         sessionKey,
         idempotencyKey: crypto.randomUUID(),
@@ -459,13 +465,21 @@ export async function runOpenClawChat({
       lastActivity = Date.now()
       if (ack?.runStarted === false && ack?.runError) {
         const text = String(ack.runError)
-        throw new TodeskError(text, {
+        throw new TodeskError(messageOfGatewayError(text), {
           status: statusOfGatewayError(text),
           code: codeOfGatewayError(text, "upstream_error"),
         })
       }
-      // ack 窗口里缓冲的事件现在按 runId 归属放行（别轮的在这一步被滤掉）
+      // ack 窗口里缓冲的事件按 runId 归属回放（第六轮 P1-4）：
+      //   带别轮 runId 的帧一律丢；ack 没给 runId 时无法归属，整段丢弃靠 ack 之后的 live 事件。
+      //   无 runId 的 delta/agent 帧放行（正文累积，final 全文会兜底纠正）；
+      //   无 runId 的 **final** 丢弃：复用 sessionKey 的上一轮残留 final 会抢答本轮
+      //   （实测网关 final 帧带 runId，见 docs/AUDIT.md；丢残留比抢答安全。
       for (const [kind, payload] of preAck.splice(0)) {
+        if (!runId) continue
+        const eventRunId = String(payload?.runId || "")
+        if (eventRunId && eventRunId !== runId) continue
+        if (!eventRunId && kind === "chat" && String(payload?.state || "") === "final") continue
         if (kind === "chat") handleChatEvent(payload)
         else handleAgentEvent(payload)
       }
@@ -522,7 +536,7 @@ export async function runOpenClawChat({
           const text = error.message || `网关拒绝了 ${entry.method}`
           // 余额不足 → 402（去签到/做任务）；真鉴权失败 → 401（宿主续期/标账号）；其余 502
           entry.reject(
-            new TodeskError(text, {
+            new TodeskError(messageOfGatewayError(text), {
               status: statusOfGatewayError(text),
               code: String(error.code || codeOfGatewayError(text, "upstream_error")),
             }),

@@ -92,7 +92,7 @@ export async function findBrowser(env = process.env) {
       return fromRegistry
     }
   }
-  browserCache = ""
+  // 空结果不缓存：用户后装浏览器不该需要重载插件才找得到（第六轮 P3-4）
   return ""
 }
 

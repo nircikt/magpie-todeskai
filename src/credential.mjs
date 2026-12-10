@@ -55,9 +55,13 @@ export function normalizeCredential(rawInput) {
     // query 与 fragment 可能并存（?state=abc#access_token=JWT）：按第一个 # 拆两段分别解析，
     // fragment 优先（OAuth 令牌在 fragment）；只切掉 # 会把含令牌的 fragment 整段丢掉。
     const hashAt = pastedText.indexOf("#")
-    const parsePairs = (text) => {
+    const parsePairs = (text, { fragment = false } = {}) => {
       const pairs = new Map()
-      for (const piece of text.replace(/^[^?#]*[?#]/, "").split("&")) {
+      // fragment 段只剥开头显式 "?"：再剥 "#后内容" 会把 #access_token=JWT?state=s /
+      // #access_token=JWT#extra 的令牌整段剥掉（第六轮 P3-1）
+      const cleaned = fragment ? text.replace(/^\?/, "") : text.replace(/^[^?#]*[?#]/, "")
+      for (const rawPiece of cleaned.split("&")) {
+        const piece = fragment ? rawPiece.split(/[?#]/)[0] : rawPiece
         const eq = piece.indexOf("=")
         if (eq <= 0) continue
         try {
@@ -69,7 +73,7 @@ export function normalizeCredential(rawInput) {
       return pairs
     }
     const query = parsePairs(hashAt >= 0 ? pastedText.slice(0, hashAt) : pastedText)
-    const fragment = hashAt >= 0 ? parsePairs(pastedText.slice(hashAt + 1)) : new Map()
+    const fragment = hashAt >= 0 ? parsePairs(pastedText.slice(hashAt + 1), { fragment: true }) : new Map()
     const token = fragment.get("token") || fragment.get("access_token") || query.get("token") || query.get("access_token") || ""
     const refreshToken = fragment.get("refresh_token") || query.get("refresh_token") || ""
     if (token) {

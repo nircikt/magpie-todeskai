@@ -58,14 +58,18 @@ export async function claimTask({ token, taskId, signal, skipTransient = true } 
       signal,
     })
     return {
-      ok: true,
+      // 上游没确认完成就不是 ok：以前 200+{} 也报 ok:true（假成功，第六轮）
+      ok: result?.completed === true || result?.already_completed === true,
       id,
       completed: result?.completed === true,
       alreadyCompleted: result?.already_completed === true,
       pointsGranted: Number(result?.points_granted || 0),
+      ...(result?.completed === true || result?.already_completed === true
+        ? {}
+        : { error: "上游没确认完成（completed/already_completed 都非 true）" }),
     }
   } catch (error) {
-    return { ok: false, id, error: String(error?.message || error) }
+    return { ok: false, id, error: String(error?.message || error), status: error?.status }
   }
 }
 
@@ -84,6 +88,8 @@ export async function claimAllTasks({ token, signal, only = [], exclude = [] } =
     const result = await claimTask({ token, taskId: task.id, signal })
     results.push({ ...task, ...result })
     if (signal?.aborted) break
+    // 鉴权/欠费/限流就别把剩下任务全试一遍：每发都是一次必败 POST（第六轮）
+    if (result.status === 401 || result.status === 402 || result.status === 429) break
   }
   const granted = results.reduce((sum, entry) => sum + (entry.pointsGranted || 0), 0)
   return {

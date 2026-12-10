@@ -16,13 +16,19 @@ export function jsonError(status, message, code = CODES.upstream, type = "upstre
   const wait = Number(retryAfter)
   const headers = {
     "cache-control": "no-store",
-    ...(status === 429 ? { "retry-after": String(Number.isFinite(wait) && wait > 0 ? Math.ceil(wait) : 60) } : {}),
+    ...(status === 429 ? { "retry-after": String(retryAfter != null && Number.isFinite(wait) && wait >= 0 ? Math.ceil(wait) : 60) } : {}),
   }
   return Response.json({ error: { message: String(message ?? "未知错误"), type, code, ...bodyExtra } }, { status, headers })
 }
 
 export function signInRequired(message) {
   return jsonError(401, message, CODES.authentication, "authentication_error")
+}
+
+/** 429 错误体补积分命中词：网关据此走 failCredit 秒透，而不是 failRate 指数重试把限流打雪崩。
+ *  HTTP 路与 WS 路共用这一份（第六轮 P2-4：WS 路曾漏补）。 */
+export function withCreditHint(message) {
+  return `${message}（若持续限流请检查积分：余额不足/额度不足时先签到或做任务）`
 }
 
 export function notImplemented(path) {
@@ -117,7 +123,16 @@ export function isAuthFailure(error) {
  *    "model requires premium token"）不是账号失效：判 401 会把好账号标「已退出」并触发无谓续期。 */
 export function isAuthMessage(text) {
   const raw = String(text || "")
-  if (/model|tier|premium|subscription|订阅|模型级/i.test(raw)) return false
+  // 订阅/档位级上下文优先排除：「subscription invalid or expired」「model requires premium token,
+  // token invalid for this tier」是模型级拒绝，不是账号失效（skill 铁律 7）。
+  if (/tier|premium|subscription|订阅|模型级/i.test(raw)) return false
+  // 强鉴权词优先于 model 上下文：文案带 model 字样但明说令牌无效/过期仍是真鉴权失败
+  // （第六轮探针："token is invalid for this model gateway" / "认证令牌无效：model 网关" 曾被吞成 403/502）。
+  const strongAuth =
+    /令牌不被接受|认证令牌无效|未提供认证令牌|SESSION_EXPIRED|token\s+(is\s+)?invalid|invalid\s+token|invalid\s+or\s+expired|authentication\s+failed|登录态已失效/i
+  if (strongAuth.test(raw)) return true
+  // 其余带 model/模型 字样的拒绝按模型级处理（403），不打死账号
+  if (/model|模型/i.test(raw)) return false
   // 裸 "Unauthorized" / "invalid or expired" 仍是真鉴权失败（模型级/订阅级已被上一行排除）；
   // 第四轮收紧时把它们整族删掉，会把 WS 真 401 文案误判 502 → 账号不标失效也不续期。
   return /令牌不被接受|认证令牌无效|未提供认证令牌|SESSION_EXPIRED|token\s+(is\s+)?invalid|invalid\s+token|invalid\s+or\s+expired|authentication\s+failed|登录态已失效|\bunauthorized\b/i.test(raw)

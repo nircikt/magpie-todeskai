@@ -100,7 +100,9 @@ export function fallbackModels() {
 
 function pickId(item) {
   if (!item || typeof item !== "object") return ""
-  for (const key of ["modelId", "id", "model", "model_id", "model_name", "code", "key", "name"]) {
+  // ⚠ 不用展示名兜底：上游对未知 id 不拒收、会照跑默认模型并扣它的积分，
+  //   拿 display name 当上游 id 等于静默烧错模型的钱（第六轮怀疑项收敛）
+  for (const key of ["modelId", "id", "model", "model_id", "model_name", "code", "key"]) {
     const value = item[key]
     if (typeof value === "string" && value.trim()) return value.trim()
   }

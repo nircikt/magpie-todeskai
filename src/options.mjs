@@ -35,9 +35,11 @@ export function optionsOf(options) {
   //   当成「用户要 0 轮历史」，模型静默失忆。false/[] 等非数字形状 likewise 回落。
   //   只有显式数字 0（或 "0"）才表示不带历史。
   const maxHistoryText = typeof maxHistoryRaw === "string" ? maxHistoryRaw.trim() : maxHistoryRaw
+  // 只认十进制数字串："0x10"/"1e2" 这类有限数字串会被 Number 收成 16/100（第六轮 P3-2）
+  const decimalText = typeof maxHistoryText === "string" && /^\d+(\.\d+)?$/.test(maxHistoryText)
   const maxHistoryGiven =
     maxHistoryText !== "" && maxHistoryText !== null && maxHistoryText !== undefined &&
-    (typeof maxHistoryText === "number" || (typeof maxHistoryText === "string" && maxHistoryText !== "" && Number.isFinite(Number(maxHistoryText))))
+    (typeof maxHistoryText === "number" || decimalText)
   return {
     chatMode: raw.chatMode === "off" ? "off" : "openclaw",
     requestTimeoutMs: positive(raw.requestTimeoutMs, 180000),

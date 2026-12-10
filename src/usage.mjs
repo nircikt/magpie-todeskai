@@ -53,8 +53,9 @@ export function creditsOf(payload) {
 
 function percentUsed(total, remaining) {
   if (!(total > 0)) return null
-  const left = remaining === null ? total : remaining
-  const used = ((total - left) / total) * 100
+  // 剩余未知绝不能当满额算 used=0（调用方都已守卫，这里再兜一层防未来误用）
+  if (remaining === null) return null
+  const used = ((total - remaining) / total) * 100
   if (!Number.isFinite(used)) return null
   return Math.max(0, Math.min(100, Math.round(used * 100) / 100))
 }

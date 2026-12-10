@@ -95,7 +95,7 @@ test("省略 stream 默认非流式（OpenAI 语义），不再给非流式客�
   const plugin = await TodeskPlugin({}, {})
   const loader = await plugin.auth.loader(async () => ({ key: TOKEN }))
   await withGateway(
-    { events: [{ type: "event", event: "chat", payload: { sessionKey: "agent:1:round3", state: "final", message: { content: "收到" } } }] },
+    { events: [{ type: "event", event: "chat", payload: { sessionKey: "agent:1:round3", runId: "r3", state: "final", message: { content: "收到" } } }] },
     async () => {
       const response = await chatRequest(loader, { model: "tds-kimi--k2.7--code", messages: [{ role: "user", content: "hi" }] })
       assert.equal(response.headers.get("content-type"), "application/json")
@@ -125,7 +125,7 @@ test("流式空正文不记成功：502 而不是 stop+[DONE]", async () => {
   const plugin = await TodeskPlugin({}, {})
   const loader = await plugin.auth.loader(async () => ({ key: TOKEN }))
   await withGateway(
-    { events: [{ type: "event", event: "chat", payload: { sessionKey: "agent:1:round3", state: "final", message: { content: [] } } }] },
+    { events: [{ type: "event", event: "chat", payload: { sessionKey: "agent:1:round3", runId: "r3", state: "final", message: { content: [] } } }] },
     async () => {
       const response = await chatRequest(loader, { model: "tds-kimi--k2.7--code", stream: true, messages: [{ role: "user", content: "hi" }] })
       assert.equal(response.status, 502)
@@ -194,7 +194,7 @@ test("agent 流先于 chat 流到达时不重复推字（前缀已推过就丢�
       events: [
         { type: "event", event: "agent", payload: { data: { stream: "assistant", delta: "你好世界" } } },
         { type: "event", event: "chat", payload: { sessionKey: "agent:1:round3", state: "delta", deltaText: "你好" } },
-        { type: "event", event: "chat", payload: { sessionKey: "agent:1:round3", state: "final", message: { content: "你好世界" } } },
+        { type: "event", event: "chat", payload: { sessionKey: "agent:1:round3", runId: "r3", state: "final", message: { content: "你好世界" } } },
       ],
     },
     async () => {

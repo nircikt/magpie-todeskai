@@ -13,7 +13,7 @@
 
 
 import { readFromClientDisk } from "./client.mjs"
-import { TodeskError, codeOf, isAuthFailure, isSuccessCode, messageOf } from "./errors.mjs"
+import { TodeskError, codeOf, isAuthFailure, isRateLimitMessage, isSuccessCode, messageOf } from "./errors.mjs"
 import { httpFetch, isCreditShortage } from "./http.mjs"
 import { AI_API } from "./context.mjs"
 import { runOpenClawChat } from "./chat.mjs"
@@ -100,6 +100,12 @@ export async function ensureConversations({ token, target = 30, maxNew = 40, sig
     } catch (error) {
       // 余额不够就别再空转 39 次：既领不到积分，还会把限流打满
       const message = String(error?.message || error)
+      // 限流最先判：429 的语义就是限流（哪怕文案里同时带「余额不足」字样），顶着刷只会把限流打满（第六轮）
+      if (error?.status === 429 || isRateLimitMessage(message)) {
+        stopReason = "上游限流，已停止刷对话"
+        break
+      }
+      // 余额不够就别再空转 39 次：既领不到积分，还会把限流打满
       if (error?.status === 402 || isCreditShortage(message)) {
         stopReason = "余额不足，已停止刷对话"
         break

@@ -4,7 +4,7 @@
 //   1. 鉴权头是裸 token：`Authorization: <access_token>`（不带 Bearer）；下载类接口才要 `Bearer `。
 //   2. 业务错误常常是 200 + {code, msg}，code 为 0/200 才算成功。
 
-import { TodeskError, codeOf, isSuccessCode, messageOf } from "./errors.mjs"
+import { TodeskError, codeOf, isSuccessCode, messageOf, withCreditHint } from "./errors.mjs"
 
 const DEFAULT_HEADERS = Object.freeze({
   accept: "application/json, text/plain, */*",
@@ -57,20 +57,26 @@ export async function request(base, path, { token, method = "GET", body, query, 
     else signal.addEventListener("abort", onAbort, { once: true })
   }
   const timer = setTimeout(() => controller.abort(new Error(`请求超时（${timeoutMs}ms）`)), timeoutMs)
+  // 自卫兜底：注入 fetch 可能吞掉 abort 永不 settle（超时后 Promise 一直挂）。
+  // 跟超时 promise 赛跑，谁先落定用谁（第六轮怀疑项收敛）。
+  const hung = new Promise((_, reject) => {
+    setTimeout(() => reject(new DOMException("请求超时（注入 fetch 吞了取消）", "TimeoutError")), timeoutMs + 100)
+  })
+  hung.catch(() => {}) // 赛跑赢定后这条 reject 不能变成 unhandledRejection
 
   let response
   let text
   try {
-    response = await httpFetch()(url, {
+    const fetchPromise = httpFetch()(url, {
       method,
       headers: { ...DEFAULT_HEADERS, ...authHeaders(token), ...(headers || {}) },
       body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
       signal: controller.signal,
     })
-    // ⚠ 读 body 也要在超时保护里：上游偶发「回了响应头然后卡住」，
-    //   以前 timer 在 finally 就清了，卡住的 body 会一直挂着不返回。
-    //   读失败更不能吞成 ""：那会让 200+空 body 被当成功（登录校验拿到 null user 也报 verified）。
-    text = await response.text()
+    fetchPromise.catch(() => {}) // 赛跑输掉后它的 rejection 不能变成 unhandledRejection
+    const settled = await Promise.race([fetchPromise.then((r) => r.text().then((bodyText) => [r, bodyText])), hung])
+    response = settled[0]
+    text = settled[1]
   } catch (networkError) {
     // 宿主注入的 fetch 可能抛自带状态的 TodeskError（如 499 取消）：原样透传，别重包成 502
     if (networkError instanceof TodeskError) throw networkError
@@ -81,6 +87,14 @@ export async function request(base, path, { token, method = "GET", body, query, 
     }
     if (controller.signal.aborted) {
       throw new TodeskError(`请求超时（${timeoutMs}ms）：${url.host} 没读完响应体`, { status: 504, code: "upstream_error" })
+    }
+    // 注入 fetch 自带的超时/取消 DOMException（我们的 controller 没 abort）也要归一：
+    // 包成 502 会让目录失败缓存把「取消/超时」记成「目录接口挂了」（第六轮 P3-1）。
+    if (networkError?.name === "TimeoutError") {
+      throw new TodeskError(`请求超时：${url.host}（注入 fetch 自带超时）`, { status: 504, code: "upstream_error" })
+    }
+    if (networkError?.name === "AbortError") {
+      throw new TodeskError("请求被取消", { status: 499, code: "aborted" })
     }
     throw new TodeskError(`连不上 ${url.host}：${networkError?.message || networkError}`, {
       status: 502,
@@ -124,7 +138,7 @@ export async function request(base, path, { token, method = "GET", body, query, 
     // 429 错误体带「余额不足/额度不足」命中词：网关据此走 failCredit 秒透，
     // 而不是按 failRate 指数 again 重试把限流打成雪崩（retry-after 由 errors.mjs 补）。
     const upstreamMessage = messageOf(payload) || `HTTP ${response.status} ${response.statusText || ""}`.trim()
-    const message = status === 429 ? `${upstreamMessage}（若持续限流请检查积分：余额不足/额度不足时先签到或做任务）` : upstreamMessage
+    const message = status === 429 ? withCreditHint(upstreamMessage) : upstreamMessage
     // 上游 Retry-After 优先：秒数或 HTTP-date 都认；听上游的窗口，别自己瞎猜 60
     let retryAfter = null
     if (status === 429) {
@@ -179,5 +193,5 @@ export async function request(base, path, { token, method = "GET", body, query, 
 
 /** 余额 / 积分不够：这既不是账号失效，也不该让上层以为是上游故障 */
 export function isCreditShortage(message) {
-  return /余额不足|积分不足|额度不足|insufficient\s+(credit|balance|quota|funds)|no\s*credit|out\s*of\s*credit|quota\s*exceeded/i.test(String(message || ""))
+  return /余额不足|积分不足|额度不足|insufficient\s+(?:\w+\s+){0,2}(credit|balance|quota|funds)|no\s*credit|out\s*of\s*credit|quota\s*exceeded/i.test(String(message || ""))
 }

@@ -233,7 +233,8 @@ export function isTokenish(text) {
  *   - Chromium 的 CRC32C 与我实现的掩码不一致，真文件全 mismatch，直接 break 了。
  * 二进制直扫不依赖这些格式细节，对「找到登录态」这个目标最稳。
  */
-const SIG_BYTES = { HS256: 32, HS384: 48, HS512: 64, RS256: 256, RS384: 256, RS512: 256, ES256: 64, ES384: 96, ES512: 132 }
+const SIG_BYTES = { HS256: 32, HSb56: 32, HS384: 48, HS512: 64, RS256: 256, RS384: 256, RS512: 256, ES256: 64, ES384: 96, ES512: 132 }
+// HSb56 = 实测客户端非标准 alg（签名 43 字符 / 32 字节，与 HS256 同宽）
 
 /** 直扫抠出来的 JWT 尾巴会吃到下一条记录的字节（varint 0x32='2'、'_'、字母都在字符类里）：
  *  ① 下一字节是 '.' 时段数 >3 → 只取前三段；② 污染并进签名段时按算法期望签名长度往后剪。
@@ -250,7 +251,10 @@ function cleanJwt(candidate) {
   let sig = parts[2]
   const expect = SIG_BYTES[String(header?.alg || "")]
   if (expect) {
-    while (sig.length && Buffer.from(sig, "base64url").length > expect) sig = sig.slice(0, -1)
+    // ⚠ 按**字符数**剪（第六轮 P2-1）：base64 解码长度在 4k+1 字符处就等于 3k 字节，
+    //   HS384/ES384/ES512（期望字节被 3 整除）用解码长度剪会永远残留 1 个污染字符。
+    const expectedChars = Math.ceil((expect * 4) / 3)
+    if (sig.length > expectedChars) sig = sig.slice(0, expectedChars)
     if (!sig.length) return ""
   }
   const jwt = `${parts[0]}.${parts[1]}.${sig}`
@@ -270,7 +274,13 @@ export function extractJwtNearKey(buffer, keyName, { maxGap = 120 } = {}) {
       // 键与 JWT 之间只该有 trailer/编码标记字节；若夹着**另一个**令牌键名，
       // 说明这是 access 键的删除记录（tombstone）邻接 refresh 的值——拾到会把 refresh 当 access。
       const gap = latin1.slice(index + keyName.length, start)
-      if (!/ToDesk-Token|Refresh-Token/i.test(gap)) {
+      // gap 只该是 trailer/编码标记字节：夹着别的键名、origin/URL（://、_https）
+      // 或任何 ≥4 的可打印串 → 这是 tombstone 邻接别站/别键的值，拾走会把别站令牌当 ToDesk（第六轮 P2-2）
+      if (/ToDesk-Token|Refresh-Token|:\/\/|_https/i.test(gap) || /[ -~]{4,}/.test(gap)) {
+        index = latin1.indexOf(keyName, index + 1)
+        continue
+      }
+      {
         let end = start
         while (end < latin1.length && /[A-Za-z0-9_\-\.]/.test(latin1[end])) end++
         const jwt = cleanJwt(latin1.slice(start, end))
