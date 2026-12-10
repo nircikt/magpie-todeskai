@@ -48,17 +48,18 @@ export function normalizeCredential(rawInput) {
     }
   }
 
-  // 2) query string：token=…&refresh_token=…
+  // 2) query string / URL fragment：token=…&refresh_token=… / cb#access_token=…
   // ⚠ 不用 URLSearchParams：它把 base64 里的 "+" 解成空格，令牌当场废掉（401 → 账号标退出）。
-  if (/[?&]?token=/.test(pastedText) && pastedText.includes("=")) {
+  // ⚠ OAuth 重定向常把令牌放 #fragment；键名大小写也要认（Token= / Access_Token=）。
+  if (/[?&#]?(token|access_token)=/i.test(pastedText) && pastedText.includes("=")) {
     const pairs = new Map()
-    for (const piece of pastedText.replace(/^[^?]*\?/, "").split("&")) {
+    for (const piece of pastedText.replace(/^[^?#]*[?#]/, "").split("&")) {
       const eq = piece.indexOf("=")
       if (eq <= 0) continue
       try {
-        pairs.set(decodeURIComponent(piece.slice(0, eq)), decodeURIComponent(piece.slice(eq + 1)))
+        pairs.set(decodeURIComponent(piece.slice(0, eq)).toLowerCase(), decodeURIComponent(piece.slice(eq + 1)))
       } catch {
-        pairs.set(piece.slice(0, eq), piece.slice(eq + 1))
+        pairs.set(piece.slice(0, eq).toLowerCase(), piece.slice(eq + 1))
       }
     }
     const token = pairs.get("token") || pairs.get("access_token") || ""
@@ -66,6 +67,9 @@ export function normalizeCredential(rawInput) {
     if (token) {
       if (/\s/.test(token)) {
         return { ok: false, message: "令牌里不该有空格：只粘 token 本身，别把整段请求头或说明文字一起带进来" }
+      }
+      if (token.trim().length < TOKEN_MIN_LENGTH) {
+        return { ok: false, message: "这段太短，不像访问令牌：粘整条 token（通常 32 字符以上）" }
       }
       return accepted(token.trim(), refreshToken)
     }
@@ -83,6 +87,10 @@ export function normalizeCredential(rawInput) {
 
   if (withoutHeader.length < TOKEN_MIN_LENGTH) {
     return { ok: false, message: "这段太短，不像访问令牌：粘整条 token（通常 32 字符以上）" }
+  }
+  // 整条 URL / 带键值的串不是裸令牌（以前 https://…#token=… 会被整条照收，登录校验才失败）
+  if (/[:\/#?=]/.test(withoutHeader)) {
+    return { ok: false, message: "这看起来是整条 URL 或请求头，不是令牌本身：只粘 token / access_token 的值" }
   }
   if (/\s/.test(withoutHeader)) {
     return { ok: false, message: "令牌里不该有空格：只粘 token 本身，别把整段请求头或说明文字一起带进来" }

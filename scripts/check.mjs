@@ -95,6 +95,24 @@ ok(
   !/response\.text\(\)\.catch\(\(\)\s*=>\s*""\)/.test(readFileSync(join(root, "src", "http.mjs"), "utf8")),
   "http.mjs 不再把 body 读失败吞成空字符串假成功",
 )
+// findBrowser 是 async：同步调用拿到 Promise（truthy）→ spawn(Promise) 必炸，登录路静默坏
+const browserText = readFileSync(join(root, "src", "browser.mjs"), "utf8")
+ok(/await findBrowser\(\)/.test(indexText), "index.mjs 浏览器登录路 await findBrowser()")
+ok(!/browserPath\s*=\s*findBrowser\(\)/.test(browserText), "browser.mjs 默认参数不再同步调 findBrowser()")
+ok(
+  /await findBrowser\(\)/.test(readFileSync(join(root, "tools", "browser-probe.mjs"), "utf8")),
+  "tools/browser-probe.mjs await findBrowser()",
+)
+
+// 第四轮：流内空正文守卫 / TodeskError 装配 / 目录不挂调用方取消 / daily 业务码守卫 /
+// 部分失败 outcome / CDP closed 闸 / 字面 null 不误判非 JSON
+ok(/import\s*\{[^}]*\bTodeskError\b[^}]*\}\s*from\s*"\.\/src\/errors\.mjs"/.test(indexText), "index.mjs 已 import TodeskError（流内守卫不会 ReferenceError）")
+ok(/const turn = earlyTurn \|\| \(await turnPromise\)[\s\S]{0,220}if \(!turn\.text\)/.test(indexText), "流式空正文在流内再判一次（reasoning-only 不假成功）")
+ok(/async function catalogFor\(token\)/.test(indexText) && /AbortSignal\.timeout\(15000\)/.test(indexText), "目录拉取用自己的超时，不挂调用方 abort")
+ok(/dailyData\?\.success === false/.test(indexText), "checkin daily 有 success:false 守卫")
+ok(/outcome: failures > 0 \? "failed"/.test(indexText), "checkin 部分失败报 failed 让宿主重试")
+ok(/if \(closed \|\| socket\.readyState !== 1\)/.test(browserText), "connectCdp 关窗后 send 立刻拒（不白等 15s）")
+ok(/let parseOk = true/.test(readFileSync(join(root, "src", "http.mjs"), "utf8")), "http.mjs 字面 null 是合法 JSON，不误判非 JSON")
 
 // ---------- 输出 ----------
 for (const line of oks) console.log(`✓ ${line}`)

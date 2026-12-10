@@ -47,9 +47,8 @@ check("登录方法 ≥5 条（粘贴 / 客户端导入 / 浏览器粘贴 / 手�
 // 离线段不打真实上游：注入 fetch stub（一律 401 业务码），--live 段再恢复真 fetch。
 // 以前「离线」冒烟其实会向 ai.todeskai.com 发免费 auth/catalog 请求，名不副实。
 const realFetch = globalThis.fetch
-configureHttp({
-  fetch: async () => new Response(JSON.stringify({ code: 200007, msg: "offline stub" }), { status: 401 }),
-})
+const offlineFetch = async () => new Response(JSON.stringify({ code: 200007, msg: "offline stub" }), { status: 401 })
+configureHttp({ fetch: offlineFetch })
 
 await checkAsync("假令牌 completeLogin 必须返回 failed（登录态读取）", async () => {
   const result = await _internal.completeLogin({ token: "bogus-token-probe-0001", refreshToken: "" }, "测试")
@@ -93,6 +92,9 @@ await checkAsync("未实现的路径给 501", async () => {
 
 await checkAsync("chatMode=off 时对话 503", async () => {
   const offPlugin = await TodeskPlugin({}, { chatMode: "off" })
+  // 工厂会 configureHttp(options.fetch)：第二次建插件把离线 stub 清成 null，
+  // 后面的离线检查会偷打真实上游。建完立刻重装 stub。
+  configureHttp({ fetch: offlineFetch })
   const loader = await offPlugin.auth.loader(async () => ({ key: "abcdef0123456789abcdef" }))
   const response = await loader.fetch("http://x/v1/chat/completions", {
     method: "POST",

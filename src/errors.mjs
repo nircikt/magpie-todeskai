@@ -11,9 +11,14 @@ export const CODES = Object.freeze({
 
 export function jsonError(status, message, code = CODES.upstream, type = "upstream_error", extra = {}) {
   // 429 必须带 retry-after：不带的话调用方（opencode / 各 agent）只能瞎猜重试间隔，
-  // 会把限流打成雪崩。60 秒是 ToDesk 侧限流窗口的保守值。
-  const headers = { "cache-control": "no-store", ...(status === 429 ? { "retry-after": "60" } : {}) }
-  return Response.json({ error: { message: String(message ?? "未知错误"), type, code, ...extra } }, { status, headers })
+  // 会把限流误判成雪崩。上游给了 Retry-After 就听上游的，没给才用 60 秒保守值。
+  const { retryAfter, ...bodyExtra } = extra
+  const wait = Number(retryAfter)
+  const headers = {
+    "cache-control": "no-store",
+    ...(status === 429 ? { "retry-after": String(Number.isFinite(wait) && wait > 0 ? Math.ceil(wait) : 60) } : {}),
+  }
+  return Response.json({ error: { message: String(message ?? "未知错误"), type, code, ...bodyExtra } }, { status, headers })
 }
 
 export function signInRequired(message) {
@@ -30,19 +35,22 @@ export function notImplemented(path) {
 }
 
 export class TodeskError extends Error {
-  constructor(message, { status = 502, code = CODES.upstream, retryable = false, business = "" } = {}) {
+  constructor(message, { status = 502, code = CODES.upstream, retryable = false, business = "", retryAfter = null } = {}) {
     super(String(message ?? "未知错误"))
     this.name = "TodeskError"
     this.status = status
     this.code = code
     this.retryable = retryable
     this.business = business // 上游业务错误码（如 400011）
+    this.retryAfter = retryAfter // 上游 Retry-After（秒），429 时透传给调用方
   }
 }
 
 /** 状态码 → OpenAI 风格的 error.type（调用方常按 type 决定要不要重试） */
 function typeOfStatus(status) {
-  if (status === 401 || status === 403) return "authentication_error"
+  if (status === 401) return "authentication_error"
+  // 403 是权限/模型级拒绝，不是鉴权失败：type 写 authentication_error 会让宿主把好账号标退出
+  if (status === 403) return "invalid_request_error"
   if (status === 402) return "insufficient_quota"
   if (status === 429) return "rate_limit_error"
   if (status === 400 || status === 422) return "invalid_request_error"
@@ -58,7 +66,7 @@ export function errorResponse(errorObject) {
       errorObject.message,
       errorObject.code,
       typeOfStatus(errorObject.status),
-      { retryable: errorObject.retryable === true },
+      { retryable: errorObject.retryable === true, retryAfter: errorObject.retryAfter },
     )
   }
   const status = Number(errorObject?.status) || 502
@@ -67,7 +75,7 @@ export function errorResponse(errorObject) {
     String(errorObject?.message || errorObject),
     errorObject?.code || CODES.upstream,
     typeOfStatus(status),
-    { retryable: errorObject?.retryable === true },
+    { retryable: errorObject?.retryable === true, retryAfter: errorObject?.retryAfter },
   )
 }
 
@@ -104,9 +112,13 @@ export function isAuthFailure(error) {
   return isAuthMessage(error.message)
 }
 
-/** 网关/上游错误文本里的真鉴权失败（WS res 错误、runError 都用它判 401） */
+/** 网关/上游错误文本里的真鉴权失败（WS res 错误、runError 都用它判 401）。
+ *  ⚠ 模型级/订阅级文案（"Unauthorized to use this model"、"subscription invalid or expired"、
+ *    "model requires premium token"）不是账号失效：判 401 会把好账号标「已退出」并触发无谓续期。 */
 export function isAuthMessage(text) {
-  return /令牌不被接受|认证令牌无效|未提供认证令牌|SESSION_EXPIRED|token.*invalid|invalid or expired|unauthori/i.test(String(text || ""))
+  const raw = String(text || "")
+  if (/model|tier|premium|subscription|订阅|模型级/i.test(raw)) return false
+  return /令牌不被接受|认证令牌无效|未提供认证令牌|SESSION_EXPIRED|token\s+(is\s+)?invalid|invalid\s+token|invalid\s+or\s+expired\s+token|authentication\s+failed|登录态已失效/i.test(raw)
 }
 
 /** 限流（不是余额、不是鉴权）：映射 429 + retry-after，别让上层当 502 重试风暴 */

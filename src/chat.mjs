@@ -76,7 +76,9 @@ export function composePrompt({ system, turns, maxHistory = 6 }) {
       .join("\n")
     parts.push(`以下是最近的对话记录：\n${history}`)
   }
-  parts.push(`用户：${turns[turns.length - 1].text}`)
+  const last = turns[turns.length - 1]
+  // 末条也可能是 assistant（客户端 prefill / 续写）：按真实角色标，别一律写「用户：」
+  parts.push(`${last.role === "assistant" ? "助手" : "用户"}：${last.text}`)
   return parts.join("\n\n")
 }
 
@@ -225,6 +227,7 @@ export async function runOpenClawChat({
     let reasoningEmitted = ""
     let thinkingTotal = ""
     let useChatStream = false
+    let runId = ""
     let lastActivity = Date.now()
     let runStarted = false
     let connectStarted = false
@@ -273,13 +276,19 @@ export async function runOpenClawChat({
       signal.addEventListener("abort", onAbort, { once: true })
     }
 
+    // 出过字之后的超时/静默：半截回答如实标 truncated 交回（与 close 路一致），
+    // 非流式客户端也能拿到半截；一个字都没出过才算 504 失败。
+    const timeoutOutcome = (message) => {
+      if (emitted) succeed(true)
+      else fail(new TodeskError(message, { status: 504 }))
+    }
     const totalTimer = setTimeout(() => {
-      fail(new TodeskError(`对话超时：${Math.round(timeoutMs / 1000)} 秒内没有结束（积分可能已经扣了）`, { status: 504 }))
+      timeoutOutcome(`对话超时：${Math.round(timeoutMs / 1000)} 秒内没有结束（积分可能已经扣了）`)
     }, timeoutMs)
     timers.push(totalTimer)
     const idleWatch = setInterval(() => {
       if (Date.now() - lastActivity > idleTimeoutMs) {
-        fail(new TodeskError(`上游 ${Math.round(idleTimeoutMs / 1000)} 秒没有新内容，已放弃`, { status: 504 }))
+        timeoutOutcome(`上游 ${Math.round(idleTimeoutMs / 1000)} 秒没有新内容，已放弃`)
       }
     }, 5000)
     timers.push(idleWatch)
@@ -310,7 +319,10 @@ export async function runOpenClawChat({
         if (piece && typeof onDelta === "function") onDelta(piece)
         return
       }
-      // 分叉（罕见）：以新流全文为准，整段补发，宁可重复不可丢
+      // 另一条流已经推得更远（agent 先于 chat 到达）：这段是已推内容的前缀，丢掉不重推。
+      // 以前这里走「分叉整段补发」，会把 emitted 缩短并重复推字。
+      if (emitted.startsWith(full)) return
+      // 真分叉（罕见）：以新流全文为准，整段补发，宁可重复不可丢
       emitted = full
       if (typeof onDelta === "function") onDelta(full)
     }
@@ -324,6 +336,7 @@ export async function runOpenClawChat({
         if (piece && typeof onReasoning === "function") onReasoning(piece)
         return
       }
+      if (reasoningEmitted.startsWith(full)) return
       reasoningEmitted = full
       if (typeof onReasoning === "function") onReasoning(full)
     }
@@ -343,6 +356,9 @@ export async function runOpenClawChat({
       if (!payload || typeof payload !== "object") return
       const keyOfEvent = payload.sessionKey
       if (sessionKey && keyOfEvent && keyOfEvent !== sessionKey) return
+      // 同会话并发轮次：只认本轮 runId 的事件，别把别轮的字串进来
+      const eventRunId = String(payload.runId || "")
+      if (runId && eventRunId && eventRunId !== runId) return
 
       const state = String(payload.state || "")
       const { text: eventText, thinking } = textOfChatEvent(payload)
@@ -392,6 +408,8 @@ export async function runOpenClawChat({
       if (stream && stream !== "assistant") return
       const keyOfEvent = payload.sessionKey || data.sessionKey
       if (sessionKey && keyOfEvent && keyOfEvent !== sessionKey) return
+      const eventRunId = String(payload.runId || data.runId || "")
+      if (runId && eventRunId && eventRunId !== runId) return
       const delta = typeof data.delta === "string" ? data.delta : ""
       if (!delta) return
       lastActivity = Date.now()
@@ -422,6 +440,7 @@ export async function runOpenClawChat({
         ...(upstreamModel ? { model: upstreamModel } : {}),
       })
       runStarted = true
+      runId = String(ack?.runId || "")
       lastActivity = Date.now()
       if (ack?.runStarted === false && ack?.runError) {
         const text = String(ack.runError)

@@ -96,6 +96,10 @@ async function verifyToken({ token, refreshToken, signal, note = "" }) {
         const newToken = swapped?.access_token || swapped?.token || swapped?.accessToken || ""
         if (newToken) {
           const freshUser = await fetchUser({ token: newToken, signal })
+          // 与主路同款守卫：200 + null body 不算校验通过（第三轮只补了主路，漏了这条重试路）
+          if (!freshUser || typeof freshUser !== "object") {
+            return { ok: false, error: "登录态没有通过校验：刷新后 /user/get 没返回用户信息" }
+          }
           return { ok: true, token: newToken, refreshToken: swapped?.refresh_token || swapped?.refreshToken || refreshToken, user: freshUser, note: "（已自动刷新并校验）" }
         }
       } catch {

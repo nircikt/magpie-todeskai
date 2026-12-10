@@ -90,10 +90,22 @@ export async function request(base, path, { token, method = "GET", body, query, 
   }
 
   let payload = null
+  let parseOk = true
   try {
     payload = text ? JSON.parse(text) : null
   } catch {
+    parseOk = false
     payload = null
+  }
+  // 200 但 body 不是 JSON（代理/认证门户拦截的 HTML）：以前静默返回 null，
+  // 调用方把 null 当「成功但没数据」，签到/任务/目录全都假成功。
+  // ⚠ 字面 "null" 是合法 JSON（parseOk=true），不能误判成非 JSON：
+  //   /user/get 返回 null 时要交给 session 的 null-user 守卫去拒。
+  if (response.ok && String(text || "").trim() && !parseOk) {
+    throw new TodeskError(`上游返回了非 JSON 响应（HTTP ${response.status}，疑似被代理或认证门户拦截）`, {
+      status: 502,
+      retryable: method === "GET",
+    })
   }
 
   if (response.status === 401) {
@@ -111,10 +123,20 @@ export async function request(base, path, { token, method = "GET", body, query, 
     // 而不是按 failRate 指数 again 重试把限流打成雪崩（retry-after 由 errors.mjs 补）。
     const upstreamMessage = messageOf(payload) || `HTTP ${response.status} ${response.statusText || ""}`.trim()
     const message = status === 429 ? `${upstreamMessage}（若持续限流请检查积分：余额不足/额度不足时先签到或做任务）` : upstreamMessage
+    // 上游 Retry-After 优先：秒数或 HTTP-date 都认；听上游的窗口，别自己瞎猜 60
+    let retryAfter = null
+    if (status === 429) {
+      const raw = response.headers?.get?.("retry-after")
+      if (raw != null && String(raw).trim()) {
+        const seconds = Number(raw)
+        retryAfter = Number.isFinite(seconds) ? seconds : Math.max(0, (Date.parse(raw) - Date.now()) / 1000)
+      }
+    }
     throw new TodeskError(
       message,
       {
         status,
+        retryAfter,
         code:
           status === 429
             ? "rate_limit_error"

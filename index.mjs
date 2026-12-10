@@ -16,7 +16,7 @@ import { findBrowser, openLoginAndReadToken } from "./src/browser.mjs"
 import { clientLoginAvailable, findClientExecutable, importFromClient, readFromClientDisk, waitForClientToken } from "./src/client.mjs"
 import { accountLabel, isExpired, maskToken, normalizeCredential } from "./src/credential.mjs"
 import { runOpenClawChat, sessionKeyFor, textOfChatEvent } from "./src/chat.mjs"
-import { CODES, errorResponse, isAuthFailure, jsonError, notImplemented, signInRequired } from "./src/errors.mjs"
+import { CODES, errorResponse, isAuthFailure, jsonError, notImplemented, signInRequired, TodeskError } from "./src/errors.mjs"
 import { configureHttp } from "./src/http.mjs"
 import { exposedId, fallbackModels, fromAvailableModels, modelListOf, upstreamIdOf } from "./src/models.mjs"
 import { accountLoginToAiApi, parsePastedLogin, resolveLoginState } from "./src/session.mjs"
@@ -82,42 +82,65 @@ function credentialOf(auth) {
   return { ok: true, credential: normalized.credential }
 }
 
-// 目录缓存：成功 10 分钟 / 失败 30 秒 + inflight 去重（以前每次 /models 都直打上游）
+// 目录缓存：成功 10 分钟 / 失败 30 秒 + inflight 去重（以前每次 /models 都直打上游）。
+// 按账号键控：多账号的 selectable 目录可能不同，inflight 共享会把 A 的目录串给 B。
 const CATALOG_TTL_MS = 10 * 60_000
 const CATALOG_FAIL_TTL_MS = 30_000
-let catalogCache = null
-let catalogInflight = null
+const catalogCache = new Map()
+const catalogInflight = new Map()
 
-async function catalogFor(token, signal) {
+async function catalogFor(token) {
   const now = Date.now()
-  if (
-    catalogCache &&
-    catalogCache.token === token &&
-    now - catalogCache.at < (catalogCache.failed ? CATALOG_FAIL_TTL_MS : CATALOG_TTL_MS)
-  ) {
-    return catalogCache.catalog
+  const cached = catalogCache.get(token)
+  if (cached && now - cached.at < (cached.failed ? CATALOG_FAIL_TTL_MS : CATALOG_TTL_MS)) {
+    return cached.catalog
   }
-  if (catalogInflight) return catalogInflight
-  catalogInflight = (async () => {
+  const running = catalogInflight.get(token)
+  if (running) return running
+  const task = (async () => {
     try {
-      const payload = await fetchAvailableModels({ token, signal })
+      // ⚠ 不挂调用方的 abort signal：caller 取消会把「取消」误记成「目录接口挂了」，
+      //   污染 30s 失败缓存，期间 live 独有模型全被误 404。目录拉取用自己的超时。
+      const payload = await fetchAvailableModels({ token, signal: AbortSignal.timeout(15000) })
       const live = fromAvailableModels(payload)
       if (Object.keys(live).length) {
-        catalogCache = { at: Date.now(), catalog: live, failed: false, token }
+        catalogCache.set(token, { at: Date.now(), catalog: live, failed: false })
+        pruneCatalogCache()
         return live
       }
-    } catch {
-      // 目录接口挂了不影响对话
+    } catch (error) {
+      // 取消/超时不写失败缓存（接口可能是好的）；真错误才缓存 30s
+      if (error?.name === "AbortError" || error?.name === "TimeoutError") return fallbackModels()
     }
     const fallback = fallbackModels()
-    catalogCache = { at: Date.now(), catalog: fallback, failed: true, token }
+    catalogCache.set(token, { at: Date.now(), catalog: fallback, failed: true })
+    pruneCatalogCache()
     return fallback
   })()
+  catalogInflight.set(token, task)
   try {
-    return await catalogInflight
+    return await task
   } finally {
-    catalogInflight = null
+    catalogInflight.delete(token)
   }
+}
+
+// 令牌每次 refresh 都轮换：Map 不设上限会在长驻宿主里无界增长（每条含整份目录）
+function pruneCatalogCache() {
+  const now = Date.now()
+  for (const [key, entry] of catalogCache) {
+    if (now - entry.at > CATALOG_TTL_MS) catalogCache.delete(key)
+  }
+  if (catalogCache.size > 64) {
+    const oldest = [...catalogCache.entries()].sort((a, b) => a[1].at - b[1].at)
+    for (const [key] of oldest.slice(0, catalogCache.size - 64)) catalogCache.delete(key)
+  }
+}
+
+// 测试隔离口：清目录缓存/inflight（否则上一个用例的失败缓存会污染下一个用例）
+function resetCatalogCache() {
+  catalogCache.clear()
+  catalogInflight.clear()
 }
 
 function usageOfText(promptText, completionText) {
@@ -264,7 +287,7 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
           async authorize() {
             let browserPath = ""
             try {
-              browserPath = findBrowser()
+              browserPath = await findBrowser()
             } catch {
               browserPath = ""
             }
@@ -415,7 +438,7 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
             const { token } = credentialState.credential
 
             if (/\/models$/.test(pathname)) {
-              const catalog = await catalogFor(token, init?.signal)
+              const catalog = await catalogFor(token)
               return Response.json({ object: "list", data: modelListOf(catalog) })
             }
 
@@ -480,7 +503,7 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
 
             // ⚠ 实测：上游 chat.send 对未知模型 id **不拒收**，照跑默认模型并扣默认模型的积分。
             //   客户端拼错模型名会静默烧错模型的钱，所以发送前先对照目录拒掉（裸旧 id 先归一再比）。
-            const catalog = await catalogFor(token, abortController.signal)
+            const catalog = await catalogFor(token)
             const catalogKey = catalog[modelId] ? modelId : exposedId(upstreamIdOf(modelId))
             if (!catalog[catalogKey]) {
               return jsonError(
@@ -601,6 +624,14 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
                   for (const delta of buffered) frame(delta)
                   buffered.length = 0
                   const turn = earlyTurn || (await turnPromise)
+                  // 空正文守卫必须在流内再判一次：reasoning-only 轮次会先推 thinking delta
+                  // 赢下 race，earlyTurn 那时还是 null，外面的守卫被绕过 → 200+stop 假成功。
+                  if (!turn.text) {
+                    throw new TodeskError(
+                      "上游这一轮没有输出文字（可能只跑了工具）。换成流式再看过程，或改一下指令。",
+                      { status: 502, code: CODES.upstream },
+                    )
+                  }
                   // 中途断线拿到的半截回答标 length，不伪装成 stop 的完整回答
                   frame({}, turn.truncated ? "length" : "stop")
                   write(
@@ -664,15 +695,24 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
           const disk = readFromClientDisk()
           if (disk.token && disk.token !== current) {
             const resolved = await resolveLoginState({ token: disk.token, refreshToken: disk.refreshToken })
-            if (resolved.ok) {
+            // ⚠ 跟随前两道闸：① 身份必须同账号（客户端登了别的账号时不能把 A 的凭据静默换成 B）；
+            //   ② 盘上令牌必须更新（exp 更旧的未过期令牌不能覆盖内存里更新的）。
+            const diskUid = resolved.user?.uid != null ? String(resolved.user.uid) : ""
+            const sameAccount = !meta.uid || !diskUid || diskUid === String(meta.uid)
+            const newer = tokenExpiryMs(disk.token) > tokenExpiryMs(current)
+            if (resolved.ok && sameAccount && newer) {
+              const label = accountLabel(resolved.user) || meta.label
               return {
                 access: resolved.token,
                 key: resolved.token,
                 ...(resolved.refreshToken ? { refresh: resolved.refreshToken } : {}),
                 expires: tokenExpiryMs(resolved.token),
+                accountId: label,
                 metadata: {
                   ...meta,
+                  label,
                   state: "verified",
+                  ...(diskUid ? { uid: diskUid } : {}),
                   ...(resolved.refreshToken ? { refreshToken: resolved.refreshToken } : {}),
                   note: "（客户端令牌已更新，自动跟随）",
                 },
@@ -783,7 +823,9 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
             try {
               const signin = await claimSignIn({ token })
               const data = signin?.result || signin?.data || signin || {}
-              const alreadyThere = /今日已领|already/i.test(String(signin?.error || data?.error || ""))
+              const alreadyThere = /今日已领|already/i.test(
+                String(signin?.error || data?.error || data?.msg || signin?.msg || ""),
+              )
               if (signin?.ok === false) {
                 // 失败原因要如实说出来：以前一律写「今日已签到」，令牌过期也显示已签到
                 if (alreadyThere) {
@@ -817,14 +859,23 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
             attempts += 1
             try {
               const daily = await claimDaily({ token })
+              const dailyData = daily?.result || daily?.data || daily || {}
+              const alreadyDaily = /今日已领|already|重复/i.test(
+                String(daily?.error || dailyData?.error || dailyData?.msg || ""),
+              )
               if (daily?.ok === false) {
-                const alreadyDaily = /今日已领|already|重复/i.test(String(daily.error || ""))
                 if (alreadyDaily) {
                   notes.push("每日积分已领过")
                 } else {
                   failures += 1
                   notes.push(`每日积分领取失败：${String(daily.error || "").slice(0, 50)}`)
                 }
+              } else if (alreadyDaily) {
+                notes.push("每日积分已领过")
+              } else if (dailyData?.success === false) {
+                // 与 signin 同款守卫：200 信封 success:false 是真失败，不能记「已领」把当天永久跳过
+                failures += 1
+                notes.push(`每日积分领取失败：${String(dailyData?.error || dailyData?.msg || "上游报 success=false").slice(0, 50)}`)
               } else {
                 const gained = Number(daily?.result?.points ?? daily?.result?.credit ?? daily?.result?.points_granted ?? NaN)
                 if (Number.isFinite(gained) && gained > 0) claimedCredit += gained
@@ -853,7 +904,9 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
 
           if (!notes.length) return { outcome: "inactive", message: "两个自动选项都关闭" }
           return {
-            outcome: claimedCredit > 0 ? "claimed" : failures > 0 && failures >= attempts ? "failed" : "done",
+            // 部分失败也报 failed：magpie 当天会重试，已领项命中「今日已领」幂等分支无副作用；
+            // 以前 claimedCredit>0 就报 claimed，签到真失败也被记成已完成 → 断签不重试。
+            outcome: failures > 0 ? "failed" : claimedCredit > 0 ? "claimed" : "done",
             credit: claimedCredit > 0 ? claimedCredit : undefined,
             message: notes.join("；"),
           }
@@ -931,6 +984,7 @@ export const _internal = {
   optionsOf,
   flagOf,
   catalogFor,
+  resetCatalogCache,
   completeLogin,
   successFromResolved,
   parsePastedLogin,

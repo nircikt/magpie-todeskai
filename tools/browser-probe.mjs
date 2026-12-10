@@ -22,7 +22,7 @@ import {
 } from "../src/browser.mjs"
 
 const headed = process.argv.includes("--headed")
-const browserPath = findBrowser()
+const browserPath = await findBrowser()
 if (!browserPath) {
   console.log("✗ 没找到 Chrome/Edge")
   process.exit(1)

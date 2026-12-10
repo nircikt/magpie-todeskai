@@ -342,3 +342,39 @@ magpie providers | Select-String ToDesk
 & $node scripts\check.mjs   # 88 通过 / 0 失败
 & $node tools\smoke.mjs     # 11/11 通过（离线段真离线）
 ```
+
+---
+
+## 十二、第四轮全面自检（0.14.0，2026-12-11）
+
+口径：工作树实况（HEAD 9ffb7b7 + 未提交热修）。两路独立审查子代理（登录/凭据路、中继/流路）+ 逐行复核 + 本地 WS/HTTP 替身探针；**零 chat.send 付费调用**，活体仅免费接口。修 28 处确认 bug（含 2 处第三轮回归）+ 2 处测试假绿；清单见 CHANGELOG 0.14.0。
+
+### 12.1 本轮最重的两个
+
+- **reasoning-only 流式假成功**（第三轮修复不完整）：`runOpenClawChat` 的 promise 有 2 个微任务 adoption 延迟，thinking delta 同步赢下首字节 race 时 `earlyTurn` 仍为 null，流外空正文守卫被绕过 → 200 + `stop` + usage(completion_tokens:1) + [DONE]。探针 dump 实证。修：空正文判定移进流内。连带发现 `index.mjs` 从未 import `TodeskError`，新守卫抛 ReferenceError 被 catch 吞成错误帧文案「TodeskError is not defined」——探针第二次 dump 才暴露，静态断言已锁 import。
+- **第三轮回归 findBrowser**：改 async 后 index / browser.mjs 默认参数 / browser-probe 三处仍同步调用 → `spawn(Promise)` ERR_INVALID_ARG_TYPE，浏览器登录路静默坏。登录路子代理用坏路径探针独立确认。
+
+### 12.2 审查提出但判定不改（记录理由）
+
+- 登录 callback 不把宿主 signal 传进 importFromClient / openLoginAndReadToken / waitForClientToken：magpie callback 契约是否给 signal 未活体证实；盲接可能改变取消语义。留观察。
+- findPageTarget 用裸 fetch 而非注入 fetch：CDP 端点是本机 loopback，注入 stub 反而会让离线测试误连；保持裸 fetch + 单次超时。
+- 跨 log 的 token/refresh 配对：readFromClientDisk 按 log 逐份取，source 已跟 token 走；跨 log 混配需要上游实测形状支持，暂无。
+- refreshAccessToken 拿过期 accessToken 当 Authorization：上游 refresh 接口实测接受（第三轮活体），不改。
+- delta 增量 vs 累计：docs/protocol.md 与全部 fixture 均增量语义；若某模型改发累计全文会滚雪球，无实测形状，留观察。
+- 首字节前无心跳：两阶段设计固有代价，空窗由 idleTimeoutMs 兜底；长思考轮可能被中间代理掐断（表现为断连，非数据损坏）。README 已注明。
+- usage 估算无 estimated 标记：上游 final 无 usage 字段，估算是唯一选择；零正文路已被空正文守卫堵死，不再报 completion_tokens:1 的假 usage。
+- 403 状态码透传正确，type 已改 invalid_request_error；宿主是否按 body type 分类未查证，改 type 是保守方向。
+
+### 12.3 测试假绿修正
+
+- round3「CDP socket 关闭 reject」原先断言 /关闭|超时/，实际走 15s 超时兜底（探针实测 15002ms）；现断言 /关闭/ 且 <1s。
+- WS 替身事件与 chat.send ack 同微任务队列 → runId 登记晚于事件，相关性过滤测不到；事件改宏任务（与真实网关帧序一致）。
+- 目录缓存跨用例污染：加 `_internal.resetCatalogCache()` 隔离口；round4 模块级装离线目录 stub，chat 用例不再偷打真实上游。
+
+### 12.4 门禁（0.14.0）
+
+```powershell
+& $node --test              # 148 通过 / 0 失败
+& $node scripts\check.mjs   # 98 通过 / 0 失败
+& $node tools\smoke.mjs     # 11/11 通过
+```

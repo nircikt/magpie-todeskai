@@ -171,6 +171,8 @@ export async function autoRunAll({
 
   const after = await listTasks({ token, signal })
   report.after = after.earned
+  // 任务总量：用量卡按钮 / CLI 的 「x/total」 显示靠它；以前从未赋值，totalText 恒空
+  report.total = after.total
   report.remaining = after.total - after.earned
   report.remainingTasks = after.tasks.filter((task) => !task.completed && !task.transient)
   return report

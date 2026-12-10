@@ -243,10 +243,15 @@ export function extractJwtNearKey(buffer, keyName, { maxGap = 120 } = {}) {
   while (index >= 0) {
     const start = latin1.indexOf("eyJ", index + keyName.length)
     if (start >= 0 && start - index <= maxGap) {
-      let end = start
-      while (end < latin1.length && /[A-Za-z0-9_\-\.]/.test(latin1[end])) end++
-      const jwt = latin1.slice(start, end)
-      if (jwt.split(".").length === 3 && jwt.length > 40) last = jwt
+      // 键与 JWT 之间只该有 trailer/编码标记字节；若夹着**另一个**令牌键名，
+      // 说明这是 access 键的删除记录（tombstone）邻接 refresh 的值——拾到会把 refresh 当 access。
+      const gap = latin1.slice(index + keyName.length, start)
+      if (!/ToDesk-Token|Refresh-Token/i.test(gap)) {
+        let end = start
+        while (end < latin1.length && /[A-Za-z0-9_\-\.]/.test(latin1[end])) end++
+        const jwt = latin1.slice(start, end)
+        if (jwt.split(".").length === 3 && jwt.length > 40) last = jwt
+      }
     }
     index = latin1.indexOf(keyName, index + 1)
   }
@@ -289,10 +294,13 @@ export function readFromClientDisk() {
       // 客户端正在运行时文件被独占：这是**预期情况**，用共享读再试
       try {
         const fd = openSync(logPath, "r")
-        const stat = fstatSync(fd)
-        buffer = Buffer.alloc(stat.size)
-        readSync(fd, buffer, 0, buffer.length, 0)
-        closeSync(fd)
+        try {
+          const stat = fstatSync(fd)
+          buffer = Buffer.alloc(stat.size)
+          readSync(fd, buffer, 0, buffer.length, 0)
+        } finally {
+          closeSync(fd)
+        }
       } catch {
         // 真读不到就跳过
       }
@@ -306,7 +314,10 @@ export function readFromClientDisk() {
       found = tokensFromPairs(parseLeveldbLog(buffer))
     }
     if (found.token || found.refreshToken) {
-      if (!best.token && found.token) best.token = found.token
+      if (!best.token && found.token) {
+        best.token = found.token
+        best.source = logPath // source 跟 token 走：CLI 打印的来源才是真来源
+      }
       if (!best.refreshToken && found.refreshToken) best.refreshToken = found.refreshToken
       if (!best.source) best.source = logPath
     }

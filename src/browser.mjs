@@ -161,7 +161,10 @@ export async function findPageTarget(httpEndpoint, { timeoutMs = 15000, urlPrefi
   const startedAt = Date.now()
   while (Date.now() - startedAt < timeoutMs) {
     try {
-      const response = await fetch(`${httpEndpoint}/json/list`)
+      // 单次 fetch 自带超时：端点 accept 但不回应时，裸 fetch 会挂到 undici headersTimeout（~300s），
+      // 外圈 deadline 检查走不到，登录 callback 假死（第三轮只修了 CDP 段，漏了这段 HTTP）。
+      const remaining = Math.max(200, timeoutMs - (Date.now() - startedAt))
+      const response = await fetch(`${httpEndpoint}/json/list`, { signal: AbortSignal.timeout(Math.min(2000, remaining)) })
       const list = await response.json()
       const pages = (Array.isArray(list) ? list : []).filter(
         (entry) => entry?.type === "page" && String(entry.url || "").startsWith(urlPrefix) && entry.webSocketDebuggerUrl,
@@ -181,16 +184,29 @@ let cdpSeq = 0
 /** 最简 CDP 客户端：连上后发 method/params，按 id 对回应 */
 export async function connectCdp(wsUrl) {
   const socket = new WebSocket(wsUrl)
-  await new Promise((resolve, reject) => {
-    socket.addEventListener("open", resolve, { once: true })
-    socket.addEventListener("error", () => reject(new Error("CDP 连接失败")), { once: true })
-  })
-
   const pending = new Map()
-  // ⚠ socket 关闭/出错必须 reject 所有 pending：否则用户中途关窗口时
-  //   poll 里的 await cdp.send 永不返回，timeoutMs 检查走不到，登录 callback 假死。
+  let closed = false
+  let opened = false
+  let rejectOpen = null
+  // close/error 监听必须在 await open **之前**挂：open+close 同 tick 到达时
+  // 后挂的监听会错过 close，send 白等满 15s（第四轮探针实测）。
+  const openPromise = new Promise((resolve, reject) => {
+    rejectOpen = reject
+    socket.addEventListener("open", () => {
+      opened = true
+      resolve()
+    }, { once: true })
+  })
+  // ⚠ socket 关闭/出错必须 reject 所有 pending 并清掉它们的 timer：否则用户中途关窗口时
+  //   poll 里的 await cdp.send 永不返回，timeoutMs 检查走不到，登录 callback 假死；
+  //   遗留 timer 还会在宿主里白活 15s。
   const rejectAll = (error) => {
-    for (const entry of pending.values()) entry.reject(error)
+    closed = true
+    if (!opened) rejectOpen?.(error)
+    for (const entry of pending.values()) {
+      clearTimeout(entry.timer)
+      entry.reject(error)
+    }
     pending.clear()
   }
   socket.addEventListener("close", () => rejectAll(new Error("CDP 连接已关闭")))
@@ -211,9 +227,17 @@ export async function connectCdp(wsUrl) {
       else entry.resolve(frame.result || {})
     }
   })
+  await openPromise
 
   return {
+    get closed() {
+      return closed
+    },
     async send(method, params = {}) {
+      // 关窗后再 send：undici 会静默丢帧，白等满 15s；直接拒，让 poll 立刻知道窗口没了
+      if (closed || socket.readyState !== 1) {
+        throw new Error("CDP 连接已关闭（浏览器窗口可能已关掉）")
+      }
       const id = ++cdpSeq
       socket.send(JSON.stringify({ id, method, params }))
       return new Promise((resolve, reject) => {
@@ -250,8 +274,10 @@ export async function openLoginAndReadToken({
   pollMs = 2000,
   timeoutMs = 300000,
   signal,
-  browserPath = findBrowser(),
+  browserPath = "",
 } = {}) {
+  // findBrowser 是 async：默认参数里直接调会拿到 Promise（truthy），spawn 必炸。
+  if (!browserPath) browserPath = await findBrowser()
   if (!browserPath) {
     throw new TodeskError(
       "没找到 Chrome / Edge。装一个 Chromium 内核浏览器，或改用「手机号 + 密码」／「粘贴访问令牌」。",
@@ -269,7 +295,16 @@ export async function openLoginAndReadToken({
   for (const name of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) {
     delete childEnv[name]
   }
-  const child = spawn(browserPath, launchArgs, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: childEnv })
+  let child
+  try {
+    child = spawn(browserPath, launchArgs, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: childEnv })
+  } catch (error) {
+    // spawn 同步抛（路径不是字符串/ENOENT 某些形状）时走不到 cleanup，profile 目录会泄漏
+    try {
+      rmSync(profileDir, { recursive: true, force: true })
+    } catch {}
+    throw new TodeskError(`浏览器启动失败：${error?.message || error}`, { status: 500 })
+  }
 
   const expression = `(() => {
     const out = { title: document.title || "", href: location.href, ready: document.readyState, keys: [] };
@@ -287,11 +322,16 @@ export async function openLoginAndReadToken({
     let settled = false
     let browserWs = ""
     let cdp = null
+    let activePortTimer = null
+    let onAbortSignal = null
     const stderrChunks = []
     let lastSeen = { keys: [], title: "", href: "", exitCode: "" }
 
     const cleanup = () => {
       settled = true
+      // spawn 失败只发 error 不发 exit：靠 exit 清 interval 会永久泄漏（长驻宿主里每 200ms 读一次文件）
+      if (activePortTimer) clearInterval(activePortTimer)
+      if (onAbortSignal) signal?.removeEventListener?.("abort", onAbortSignal)
       try {
         cdp?.close()
       } catch {}
@@ -313,7 +353,8 @@ export async function openLoginAndReadToken({
 
     if (signal) {
       if (signal.aborted) return fail(new TodeskError("已取消", { status: 499 }))
-      signal.addEventListener("abort", () => fail(new TodeskError("已取消", { status: 499 })), { once: true })
+      onAbortSignal = () => fail(new TodeskError("已取消", { status: 499 }))
+      signal.addEventListener("abort", onAbortSignal, { once: true })
     }
 
     child.on("error", (error) => fail(new TodeskError(`浏览器启动失败：${error?.message || error}`, { status: 500 })))
@@ -324,7 +365,7 @@ export async function openLoginAndReadToken({
     }
     child.stdout?.on("data", capture)
     child.stderr?.on("data", capture)
-    const activePortTimer = setInterval(() => {
+    activePortTimer = setInterval(() => {
       if (browserWs || settled) return
       const fromFile = readDevToolsActivePort(profileDir)
       if (fromFile) browserWs = fromFile
@@ -414,7 +455,11 @@ export async function openLoginAndReadToken({
             return resolve({ token, refreshToken: exactRefresh || looseRefresh, keys: lastSeen.keys })
           }
         }
-      } catch {
+      } catch (error) {
+        // 窗口被用户关掉：立刻报「窗口已关闭」，别每轮白等 15s 拖到 300s 超时
+        if (cdp?.closed) {
+          return fail(new TodeskError("浏览器窗口已关闭，没读到登录态。再点一次登录会重新弹窗。", { status: 499 }))
+        }
         // 页面跳转 / 上下文切换时 evaluate 会失败，继续等
       }
 

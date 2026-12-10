@@ -1,5 +1,55 @@
 # Changelog
 
+## 0.14.0 — 2026-12-11
+
+第四轮全面自检（两路独立审查子代理 + 逐行复核 + 本地替身探针，零付费调用）：修 28 处确认 bug（含 2 处第三轮回归）、2 处测试假绿；新增 20 个回归测试（148 测试 / 98 契约断言 / 11 冒烟全绿）。
+
+### P1（假成功 / 静默坏）
+
+- **reasoning-only 轮次流式假成功**：上游 final 只带 thinking 块时，thinking delta 先赢下首字节 race，流外空正文守卫被绕过 → 200 + `stop` + [DONE]。空正文判定移进流内（`turn.text` 为空走 SSE 错误帧 502）。顺带修 `index.mjs` 漏 import `TodeskError` 导致守卫抛 ReferenceError 被吞成错误帧文案。
+- **第三轮回归：findBrowser 改 async 后三处同步调用**（index / browser 默认参数 / browser-probe）→ `spawn(Promise)` 必炸，浏览器登录路静默坏；全部改 await + 静态断言 + 回归测试。
+
+### P2（假成功 / 串数据 / 误标账号 / 泄漏）
+
+- agent 流先于 chat 流到达时重复推字：反向前缀守卫（`emitted.startsWith(full)` 直接跳过）。
+- 429 无视上游 `Retry-After`：捕获秒数/HTTP-date 并透传到响应头。
+- 200 + 非 JSON body（代理/门户 HTML）静默 null 假成功：抛 502（GET 可重试）；字面 `"null"` 是合法 JSON，不误判（交给 session 的 null-user 守卫）。
+- checkin signin 200 信封 `success:false` + msg「今日已领取」误判失败：already 判定纳入 msg。
+- checkin daily 缺 `success:false` 守卫：失败被记「每日积分已领」当天永久跳过；补齐。
+- checkin 部分失败（签到真失败 + 每日成功）报 claimed 断签不重试：`failures>0` 一律 failed（已领项重试命中幂等分支）。
+- composePrompt 末条 assistant 被标「用户：」：按真实角色标。
+- 目录缓存单槽跨账号串目录：按 token 键控 Map。
+- 目录拉取挂调用方 abort：caller 取消污染 30s 失败缓存 → live 独有模型误 404；改独立 15s 超时，取消/超时不写失败缓存；Map 加 64 容量 + 过期淘汰（refresh 轮换不再无界增长）。
+- verifyToken 401→refresh 重试路漏 null-user 守卫：补齐（与主路同款）。
+- refresh 路①跟随客户端磁盘令牌无身份/新旧闸：uid 不同不跟、exp 更旧不跟、label/accountId 同步更新。
+- autoRunAll 报告无 `total`：用量卡/CLI 的「x/total」文案永久消失；补 `report.total`。
+- findPageTarget 裸 fetch 无超时：端点 accept 不回应时挂到 undici headersTimeout；单次 fetch 2s 上限。
+- connectCdp：close 监听后挂错过同 tick close、rejectAll 不清 timer、关窗后 send 白等 15s；监听前置 + closed 闸 + clearTimeout + poll 遇 closed 立刻报「窗口已关闭」。
+- 登录 cleanup：spawn 只发 error 不发 exit 时 interval 永久泄漏、abort 监听不摘、spawn 同步抛时 profile 目录泄漏；全补。
+- 粘贴令牌：OAuth `#fragment` / 大写键名不认、整条 URL 照收、query 值无最小长度；全补。
+- leveldb 直扫：access 键 tombstone 邻接 refresh JWT 时把 refresh 当 access；键与 JWT 之间夹另一键名则跳过。
+- 读 leveldb 共享读 fd 无 try/finally；`source` 不跟 token 走；补。
+- `isAuthMessage` 把模型级/订阅级文案（"Unauthorized to use this model"、"subscription invalid or expired"）判 401 打死好账号：收紧正则 + 模型/订阅上下文排除。
+- 403 的 `error.type` 是 authentication_error 会让宿主误标账号：改 invalid_request_error。
+- maxHistory 空白串/`false`/`[]` 被 Number 强转成 0 → 模型静默失忆：非数字形状回落 6。
+- 每日额度 used 超 granted 不截断：clamp 100。
+- chat/agent 事件不做 runId 相关性：同会话并发轮次串字；ack runId 登记后过滤别轮事件。
+- 出过字后 idle/total 超时 504 丢半截（与 close 路不一致）：有字就 succeed(truncated=true)。
+- smoke 第二次建插件把离线 fetch stub 清成 null：建完重装 stub。
+
+### 测试假绿修正
+
+- round3「CDP 关闭 reject」实际靠 15s 超时通过：断言收紧为 /关闭/ 且耗时 <1s。
+- round4 替身事件与 ack 同微任务队列导致 runId 未登记：事件改宏任务；目录缓存加测试隔离 reset 口。
+
+### 门禁（0.14.0）
+
+```powershell
+& $node --test              # 148 通过 / 0 失败
+& $node scripts\check.mjs   # 98 通过 / 0 失败
+& $node tools\smoke.mjs     # 11/11 通过
+```
+
 ## 0.13.0 — 2026-12-11
 
 第三轮全面自检（两路独立只读审查 + 逐行复核 + 网关活体探针）：修 23 处确认 bug，新增 23 个回归测试（128 测试 / 88 契约断言 / 11 冒烟全绿）。

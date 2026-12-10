@@ -31,16 +31,20 @@ export function optionsOf(options) {
     return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
   }
   const maxHistoryRaw = raw.maxHistory
-  // ⚠ 空串/null/undefined 回落默认 6：Number("")===0 会把「宿主没给值」当成「用户要 0 轮历史」，
-  //   模型静默失忆。只有显式数字 0 才表示不带历史。
-  const maxHistoryGiven = maxHistoryRaw !== "" && maxHistoryRaw !== null && maxHistoryRaw !== undefined
+  // ⚠ 空串/空白串/null/undefined 回落默认 6：Number("")===0、Number(" ")===0 会把「宿主没给值」
+  //   当成「用户要 0 轮历史」，模型静默失忆。false/[] 等非数字形状 likewise 回落。
+  //   只有显式数字 0（或 "0"）才表示不带历史。
+  const maxHistoryText = typeof maxHistoryRaw === "string" ? maxHistoryRaw.trim() : maxHistoryRaw
+  const maxHistoryGiven =
+    maxHistoryText !== "" && maxHistoryText !== null && maxHistoryText !== undefined &&
+    (typeof maxHistoryText === "number" || (typeof maxHistoryText === "string" && maxHistoryText !== "" && Number.isFinite(Number(maxHistoryText))))
   return {
     chatMode: raw.chatMode === "off" ? "off" : "openclaw",
     requestTimeoutMs: positive(raw.requestTimeoutMs, 180000),
     idleTimeoutMs: positive(raw.idleTimeoutMs, 90000),
     maxHistory:
-      maxHistoryGiven && Number.isFinite(Number(maxHistoryRaw)) && Number(maxHistoryRaw) >= 0
-        ? Math.floor(Number(maxHistoryRaw))
+      maxHistoryGiven && Number(maxHistoryText) >= 0
+        ? Math.floor(Number(maxHistoryText))
         : 6,
     autoDailySignin: flagOf(raw.auto_daily_signin, true),
     autoTasks: flagOf(raw.auto_tasks, false),

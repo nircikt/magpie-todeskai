@@ -167,6 +167,73 @@ test("未知模型 id 发送前 404：上游对未知 id 照跑默认模型扣�
   }
 })
 
+test("findBrowser 异步化后调用点不拿 Promise 当路径：坏路径快速失败不挂死", async () => {
+  const { openLoginAndReadToken } = await import("../src/browser.mjs")
+  await assert.rejects(
+    () => openLoginAndReadToken({ browserPath: "Z:\\nonexistent\\chrome.exe", timeoutMs: 1500 }),
+    /浏览器启动失败/,
+  )
+})
+
+test("agent 流先于 chat 流到达时不重复推字（前缀已推过就丢）", async () => {
+  const { runOpenClawChat } = await import("../src/chat.mjs")
+  const deltas = []
+  await withGateway(
+    {
+      events: [
+        { type: "event", event: "agent", payload: { data: { stream: "assistant", delta: "你好世界" } } },
+        { type: "event", event: "chat", payload: { sessionKey: "agent:1:round3", state: "delta", deltaText: "你好" } },
+        { type: "event", event: "chat", payload: { sessionKey: "agent:1:round3", state: "final", message: { content: "你好世界" } } },
+      ],
+    },
+    async () => {
+      const turn = await runOpenClawChat({
+        token: TOKEN,
+        messages: [{ role: "user", content: "hi" }],
+        timeoutMs: 3000,
+        idleTimeoutMs: 1500,
+        openSocket: (url) => new GatewayWS(url),
+        onDelta: (piece) => deltas.push(piece),
+      })
+      assert.equal(turn.text, "你好世界")
+      assert.equal(deltas.join(""), "你好世界", `实际推了：${JSON.stringify(deltas)}`)
+    },
+  )
+})
+
+test("composePrompt 末条 assistant 按真实角色标（prefill 不被写成「用户：」）", async () => {
+  const { flattenMessages, composePrompt } = await import("../src/chat.mjs")
+  const prompt = composePrompt({
+    ...flattenMessages([
+      { role: "user", content: "写首诗" },
+      { role: "assistant", content: "床前明月光" },
+    ]),
+    maxHistory: 6,
+  })
+  assert.ok(prompt.endsWith("助手：床前明月光"), prompt)
+})
+
+test("checkin：200 信封 success:false 但 msg 今日已领取 → 已签到而不是失败", async () => {
+  const plugin = await TodeskPlugin({}, {})
+  configureHttp({
+    fetch: async (url) => {
+      const path = String(url)
+      const data = path.includes("/signin/claim")
+        ? { success: false, msg: "今日已领取" }
+        : { points: 0 }
+      return new Response(JSON.stringify({ code: 200, data }), { status: 200, headers: { "content-type": "application/json" } })
+    },
+  })
+  try {
+    const result = await plugin.auth.checkin(async () => ({ access: TOKEN, key: TOKEN }), "todeskai", {})
+    assert.equal(result.outcome, "done")
+    assert.match(result.message, /今日已签到/)
+    assert.ok(!/签到失败/.test(result.message), result.message)
+  } finally {
+    configureHttp({})
+  }
+})
+
 test("每日额度只知总量时省略 used（不编 0，避免用尽账号被当新账号）", () => {
   const windows = windowsOf({ balance: null, quota: { total: 100 } })
   assert.equal(windows.length, 1)
@@ -269,7 +336,10 @@ test("CDP socket 关闭时 pending 调用 reject，登录轮询不会永久挂�
   globalThis.WebSocket = DeadWS
   try {
     const cdp = await connectCdp("ws://127.0.0.1:1/devtools/page/x")
-    await assert.rejects(() => cdp.send("Runtime.evaluate", { expression: "1" }), /关闭|超时/)
+    const startedAt = Date.now()
+    // 必须走「关闭」立刻 reject，而不是 15s 超时兜底（否则测试假绿、关窗后每轮 poll 白等）
+    await assert.rejects(() => cdp.send("Runtime.evaluate", { expression: "1" }), /关闭/)
+    assert.ok(Date.now() - startedAt < 1000, `close-reject 耗时 ${Date.now() - startedAt}ms`)
   } finally {
     globalThis.WebSocket = realWS
   }

@@ -22,6 +22,8 @@ magpie plugin login todeskai        # 粘一条访问令牌
 
 模型目录来自账号级 `/aiApi/models/available`，拿不到才用静态兜底表。每个模型的 `description` 里带**消耗倍率**和智能分。
 
+⚠ **0.14.0 自检修复**：reasoning-only（只思考不说话）轮次流式不再 200+`stop` 假成功，改 SSE 错误帧 502；模型级/订阅级拒绝文案不再误判 401 打死账号；checkin 部分失败报 failed 让 magpie 当天重试（已领项幂等）；出过字后超时返回半截并标 `length`（与断线路一致）；429 透传上游 `Retry-After`。详见 CHANGELOG 0.14.0 与 docs/AUDIT.md §十二。
+
 ⚠ **0.13.0 行为变更（OpenAI 语义对齐）**：省略 `stream` 现在返回普通 JSON（要 SSE 请显式 `stream:true`）；缺 `model` 字段返回 400；**未知模型 id 返回 404**（实测上游对未知 id 不报错、照跑默认模型并扣它的积分，故发送前对照目录拒掉）；上游中途断线拿到的半截回答 `finish_reason` 为 `length`（不再伪装 `stop`）；流式请求在上游首字节前失败（鉴权/余额/限流）直接返回真实 HTTP 状态码，不再包成 200 SSE。magpie 网关自身总是带 `stream:true`，不受默认值变更影响。
 
 ⚠ **客户端用的模型 id 是 `tds-` 前缀 + 双横线编码**（0.12.0 起）：magpie 网关会按模型 id 的家族/后缀套内置 models.dev 目录，把 `context_length` / `pricing` / `reasoning_levels` 覆盖成目录值（实测**只加 `tds-` 前缀仍命中**）。把上游 id 的每个单横线写成双横线后脱开目录键，网关省略 `context_length` / `pricing`，并返回 `reasoning_levels:[]`（未知，而不是编造）。上游真实 id 保留在 `api.id`，对话时自动还原（双横线→单横线），旧客户端直发上游 id 也兼容。残留一项：网关 `tool_call` 仍是宿主适配器默认 `true`；插件不转发 tools（上游 `chat.send` 拒收），详见 [docs/AUDIT.md](docs/AUDIT.md)。
