@@ -33,6 +33,14 @@ const args = launchArguments({ profile: profileDir, url: UC_LOGIN_PAGE })
 if (!headed) args.push("--headless=new")
 
 const child = spawn(browserPath, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] })
+// 坏路径 ENOENT 只发 error 事件：不接就是 uncaughtException 崩（不是干净 ✗），profile 也泄漏
+child.on("error", (error) => {
+  console.log(`✗ 浏览器启动失败：${error?.message || error}`)
+  try {
+    rmSync(profileDir, { recursive: true, force: true })
+  } catch {}
+  process.exit(1)
+})
 const stderrChunks = []
 let browserWs = ""
 
@@ -111,5 +119,8 @@ main()
   .catch((error) => {
     console.log(`✗ ${error?.message || error}`)
     child.kill()
+    try {
+      rmSync(profileDir, { recursive: true, force: true })
+    } catch {}
     process.exit(1)
   })

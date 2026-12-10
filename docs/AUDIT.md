@@ -378,3 +378,36 @@ magpie providers | Select-String ToDesk
 & $node scripts\check.mjs   # 98 通过 / 0 失败
 & $node tools\smoke.mjs     # 11/11 通过
 ```
+
+---
+
+## 十三、第五轮全面自检（0.15.0，2026-12-11）
+
+方法同第四轮：两路独立只读审查子代理（入口/鉴权/计费路、流/凭据/浏览器路）+ 主线逐行复核 + 本地替身探针（假 leveldb、WS 替身、封网 fetch stub），零付费 chat.send。基线 HEAD 0b93ab2 复核绿（round3+round4 31/31、smoke 11/11、check 98/0）。
+
+### 13.1 确认并修复（23 处代码 + 4 处测试卫生）
+
+P1：refresh 路①闸序（resolve 先消耗 refresh 轮换、闸却比过期盘令牌 exp → 好凭据被丢弃、路②拿已作废旧 refresh 必 200007 → 账号判死；探针实证 R1 被用两次）；磁盘身份闸缺 uid 全开 → 跨账号静默换凭据（探针实证 meta.uid 缺失 + 盘 uid=2 → followed=true）。
+
+P2：isAuthMessage 第四轮收紧删裸 unauthorized/invalid-or-expired（回归）；模型级拒绝 502→403+model_not_allowed；shouldFollowDisk 严格 > 让不透明令牌永不跟随（回归）；credential query 值吞 #fragment 与 query+fragment 并存丢 fragment 令牌；leveldb JWT 尾巴吃下一记录字节（varint 0x32='2'、'_'、'.'）；chat.send→ack 窗口别轮 final 抢答；catalogFor 自身超时被 http 转 TodeskError499 绕过「不写失败缓存」守卫（探针实证 15002ms 后 live 独有模型 404）；工厂 configureHttp(undefined) 清 stub 致离线用例真出网；交换路 200+null 记 verified；200006 归 502 宿主永不续期；daily 裸「重复」把节流文案记已领。
+
+P3：automation 401 早停；browser-probe spawn error 未接 + profile 泄漏；browser cleanup 短命进程泄漏 profile；CDP CLOSING 未识别；smoke --live 双计数；signin 嵌套 points；usage 三路钳；balance.change 真扣费被丢 + token 估算无口径；注入 fetch 的 TodeskError 被重包 502；isCreditShortage 裸 insufficient 过宽。
+
+测试卫生：round3/round4 模块级离线 stub + beforeEach 清缓存；round4 超时用例补真覆盖；hooks 断言收紧 done/credit undefined；auth-state 适配身份闸 + 跨账号负例；client-jwt fixture 改 43 字符真 HS256 签名长度。
+
+### 13.2 怀疑但未动（证据不足，留缺口）
+
+- 双 thinking 流（chat+agent）同段思考可能双计 thinkingTotal；累计 delta 快照若上游改发全量会双计 chatText；final 比 agent 已推前缀短时丢尾——三者都缺上游真实帧序实测，现有前缀去重是保守兜底。
+- tombstone 守卫只认 ToDesk-Token/Refresh-Token 两键名（id_token 邻接未覆盖）；last-match 回退在最新一条被守卫时拾旧令牌。
+- isAuthMessage 排除任何含 model 的文案（真鉴权文案带 model 字样会漏）；"token expired"/"登录已过期" 措辞未覆盖（缺上游原话）。
+- 登录回调不收 signal；findPageTarget 裸 fetch 无超时上限外的取消；跨 log 的 token/refresh 配对可能错代。
+- `/aiApi/user/refresh_token/ack` 从未调用（轮换是否需 ack 落定缺实测）；successFromResolved 不带 expires（宿主是否依赖缺实测）；api.mjs refresh 用过期 accessToken 作 Authorization（上游接受，第三轮实测）。
+- 首字节前无心跳（idleTimeoutMs 兜底，已文档化的取舍）。
+
+### 13.3 门禁（0.15.0）
+
+```powershell
+& $node --test              # 163 通过 / 0 失败
+& $node scripts\check.mjs   # 114 通过 / 0 失败
+& $node tools\smoke.mjs     # 11/11 通过
+```

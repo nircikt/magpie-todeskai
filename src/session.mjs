@@ -41,6 +41,10 @@ export async function accountLoginToAiApi({ accountToken, refreshToken = "", sig
       return { ok: false, error: "交换接口没返回 access token" }
     }
     const user = await fetchUser({ token: swapped.token, signal })
+    // 200 + null/非对象用户 = 代理/门户假成功：记 verified 会入库一个无 uid 的假账号
+    if (!user || typeof user !== "object") {
+      return { ok: false, error: "登录态没有通过校验：交换后 /user/get 没返回用户信息" }
+    }
     return {
       ok: true,
       token: swapped.token,

@@ -24,7 +24,7 @@ test("JWT 分段不完整就跳过", () => {
 
 test("tokensFromBinary 同时抠 access 和 refresh", () => {
   const a = "eyJhbGciOiJIUzI1NiJ9.eyJhIjoxfQ.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-  const r = "eyJhbGciOiJIUzI1NiJ9.eyJhIjoyfQ.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  const r = "eyJhbGciOiJIUzI1NiJ9.eyJhIjoyfQ.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
   const buffer = Buffer.from(
     `ToDesk-Token-AI\x00\x01${a} Refreshtokenmarker Refresh-Token-AI\x00\x01${r}`,
     "latin1",

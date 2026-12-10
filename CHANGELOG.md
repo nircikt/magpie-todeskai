@@ -1,5 +1,57 @@
 # Changelog
 
+## 0.15.0 — 2026-12-11
+
+第五轮全面自检（两路独立审查子代理 + 逐行复核 + 本地替身探针，零付费调用）：修 23 处确认 bug（含 2 处第四轮回归、1 处 P1 打死账号）、4 处测试假绿/卫生；新增 15 个回归测试（163 测试 / 114 契约断言 / 11 冒烟全绿）。
+
+### P1（打死账号）
+
+- **refresh 路①闸序颠倒**：`resolveLoginState` 先消耗 refresh 轮换（不可逆），随后才比 `disk.token` 的 exp；盘上 access 已过期时闸必失败 → 刚轮换出的好凭据被丢弃，路②再拿已作废的旧 refresh 必 200007 → 账号判 `expired`。新旧闸提到 resolve 之前（纯读 JWT，零副作用），不更新整段跳过。
+- **磁盘身份闸收紧**：原闸 `!meta.uid || !diskUid || 相等` 在任一边缺 uid 时全开 → 客户端登了别的账号会把 A 的凭据静默换成 B。改为两边 uid 都已知且相等才跟随；缺任一边宁可不跟随（路②仍能续期）。老账号记录缺 uid 时失去磁盘跟随，属有意取舍。
+
+### P2（假成功 / 串数据 / 误标账号 / 缓存污染）
+
+- **第四轮回归：isAuthMessage 收紧删掉裸 `unauthorized` / `invalid or expired`** → 真 WS 401 被归 502 不续期。恢复并加模型/订阅上下文排除。
+- **模型级/订阅级拒绝归 502**：新增 `isModelLevelMessage`，映射 403 + `model_not_allowed`（不再打死账号也不冒充上游故障）。
+- **第四轮回归：`shouldFollowDisk` 严格 `>`** 让不透明令牌（双 exp=0）永远不跟随磁盘；双 0 交给身份闸 + 校验后跟随。
+- **credential 粘贴**：① `?token=JWT#frag` 把 fragment 吞进令牌值；② `?state=abc#access_token=JWT` 整段 fragment 被切掉丢令牌。改按第一个 `#` 拆 query/fragment 双段分别解析，fragment 优先。
+- **leveldb 直扫 JWT 尾巴污染**：贪婪字符类把下一记录的 varint（0x32='2'）/`_https…`/`.` 吃进签名段或段数 >3 → 令牌废。`cleanJwt` 取前三段 + 按算法期望签名字节数只往后剪（比期望短的假签名/真截断不动）。
+- **chat.send→ack 窗口串轮**：runId 登记前别轮 `final` 能把本轮 resolve 成别轮答案。窗口内事件先缓冲，ack 后按 runId 归属放行。
+- **目录拉取自身 15s 超时污染失败缓存**：http 层把外部 abort 转成 `TodeskError(499/aborted)`，catch 只认 `AbortError/TimeoutError` → 超时被记 30s 失败缓存，期间 live 独有模型全误 404。catch 追加 499/504/aborted 排除。
+- **工厂 `configureHttp({fetch:undefined})` 清掉已装配 stub** → 离线用例偷打真实上游（实测 globalFetchHits=1）。没注入时不再 configure。
+- **账号交换路 200+null 用户记 verified**（第三/四轮只补了 verifyToken 两条路）：补同款守卫，假账号不再入库。
+- **业务码 200006（access 过期应续期）归 502** → 宿主永不触发 refresh。并入 authCode → 401 SESSION_EXPIRED。
+- **daily「已领」正则含裸「重复」**：节流文案「系统繁忙，请勿重复提交」被记已领 → 当天永久跳过。改精确「已领/already claimed…」族。
+
+### P3（小缺陷 / 泄漏 / 口径）
+
+- 刷对话遇登录态失效立即停（原来空转 39 轮必 401 握手）。
+- browser-probe 接 `child.on("error")`（坏路径 ENOENT 原为 uncaughtException）+ 失败路清 profile。
+- browser cleanup 先同步试删 profile；失败路延迟重试保持引用（短命进程不再泄漏 profile）。
+- CDP CLOSING 但 close 事件未到时，send 闸的「连接已关闭」也按关窗快速失败。
+- smoke `--live` 双计数（失败同时打印 ✗ 和 ✓）改单计数。
+- signin 嵌套 `data.data.points` 认得（原来只读顶层丢 credit）。
+- 每日 used 三路统一钳 [0,100]（usedPercentage 直通曾报 150、负 used 曾报 -5）。
+- 网关 `balance.change` 真实扣费增量进 `usage.credit_delta`；len/2 token 估算标 `tokens_estimated:true` 口径。
+- http 注入 fetch 抛的 `TodeskError` 原样透传（不再重包 502 丢状态）。
+- `isCreditShortage` 裸 `insufficient` 收紧为 `insufficient credit/balance/quota/funds`（权限错不再当欠费）。
+
+### 测试假绿 / 卫生
+
+- round3 前四用例 + round4 多处真出网：工厂重置 stub 击穿离线承诺 → 两文件装模块级离线目录 stub + `beforeEach` 清缓存重装。
+- round4「取消/超时不污染缓存」用例只测了平凡成立的调用方取消；真正坏的超时路由新增用例覆盖。
+- hooks「已签到」断言放行 claimed → 收紧为 done 且 credit undefined。
+- auth-state 磁盘跟随用例适配身份闸（metadata 带同账号 uid；另加跨账号不跟随断言）。
+- client-jwt 假签名 fixture 改 43 字符（真 HS256 签名长度），与剪枝规则自洽。
+
+### 门禁（0.15.0）
+
+```powershell
+& $node --test              # 163 通过 / 0 失败
+& $node scripts\check.mjs   # 114 通过 / 0 失败
+& $node tools\smoke.mjs     # 11/11 通过
+```
+
 ## 0.14.0 — 2026-12-11
 
 第四轮全面自检（两路独立审查子代理 + 逐行复核 + 本地替身探针，零付费调用）：修 28 处确认 bug（含 2 处第三轮回归）、2 处测试假绿；新增 20 个回归测试（148 测试 / 98 契约断言 / 11 冒烟全绿）。

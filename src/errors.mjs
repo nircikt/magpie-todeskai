@@ -118,10 +118,18 @@ export function isAuthFailure(error) {
 export function isAuthMessage(text) {
   const raw = String(text || "")
   if (/model|tier|premium|subscription|订阅|模型级/i.test(raw)) return false
-  return /令牌不被接受|认证令牌无效|未提供认证令牌|SESSION_EXPIRED|token\s+(is\s+)?invalid|invalid\s+token|invalid\s+or\s+expired\s+token|authentication\s+failed|登录态已失效/i.test(raw)
+  // 裸 "Unauthorized" / "invalid or expired" 仍是真鉴权失败（模型级/订阅级已被上一行排除）；
+  // 第四轮收紧时把它们整族删掉，会把 WS 真 401 文案误判 502 → 账号不标失效也不续期。
+  return /令牌不被接受|认证令牌无效|未提供认证令牌|SESSION_EXPIRED|token\s+(is\s+)?invalid|invalid\s+token|invalid\s+or\s+expired|authentication\s+failed|登录态已失效|\bunauthorized\b/i.test(raw)
 }
 
 /** 限流（不是余额、不是鉴权）：映射 429 + retry-after，别让上层当 502 重试风暴 */
 export function isRateLimitMessage(text) {
   return /请求过于频繁|操作过于频繁|限流|频率限制|rate.?limit|too many requests|throttl/i.test(String(text || ""))
+}
+
+/** 模型级/订阅级拒绝：映射 403（权限），不是 401（账号失效）也不是 502（可重试上游错误） */
+export function isModelLevelMessage(text) {
+  const raw = String(text || "")
+  return /model|tier|premium|subscription|订阅|模型级/i.test(raw) && /unauthori|invalid|expired|not allowed|permission|denied|requires/i.test(raw)
 }

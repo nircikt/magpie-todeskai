@@ -52,18 +52,26 @@ export function normalizeCredential(rawInput) {
   // ⚠ 不用 URLSearchParams：它把 base64 里的 "+" 解成空格，令牌当场废掉（401 → 账号标退出）。
   // ⚠ OAuth 重定向常把令牌放 #fragment；键名大小写也要认（Token= / Access_Token=）。
   if (/[?&#]?(token|access_token)=/i.test(pastedText) && pastedText.includes("=")) {
-    const pairs = new Map()
-    for (const piece of pastedText.replace(/^[^?#]*[?#]/, "").split("&")) {
-      const eq = piece.indexOf("=")
-      if (eq <= 0) continue
-      try {
-        pairs.set(decodeURIComponent(piece.slice(0, eq)).toLowerCase(), decodeURIComponent(piece.slice(eq + 1)))
-      } catch {
-        pairs.set(piece.slice(0, eq).toLowerCase(), piece.slice(eq + 1))
+    // query 与 fragment 可能并存（?state=abc#access_token=JWT）：按第一个 # 拆两段分别解析，
+    // fragment 优先（OAuth 令牌在 fragment）；只切掉 # 会把含令牌的 fragment 整段丢掉。
+    const hashAt = pastedText.indexOf("#")
+    const parsePairs = (text) => {
+      const pairs = new Map()
+      for (const piece of text.replace(/^[^?#]*[?#]/, "").split("&")) {
+        const eq = piece.indexOf("=")
+        if (eq <= 0) continue
+        try {
+          pairs.set(decodeURIComponent(piece.slice(0, eq)).toLowerCase(), decodeURIComponent(piece.slice(eq + 1)))
+        } catch {
+          pairs.set(piece.slice(0, eq).toLowerCase(), piece.slice(eq + 1))
+        }
       }
+      return pairs
     }
-    const token = pairs.get("token") || pairs.get("access_token") || ""
-    const refreshToken = pairs.get("refresh_token") || ""
+    const query = parsePairs(hashAt >= 0 ? pastedText.slice(0, hashAt) : pastedText)
+    const fragment = hashAt >= 0 ? parsePairs(pastedText.slice(hashAt + 1)) : new Map()
+    const token = fragment.get("token") || fragment.get("access_token") || query.get("token") || query.get("access_token") || ""
+    const refreshToken = fragment.get("refresh_token") || query.get("refresh_token") || ""
     if (token) {
       if (/\s/.test(token)) {
         return { ok: false, message: "令牌里不该有空格：只粘 token 本身，别把整段请求头或说明文字一起带进来" }

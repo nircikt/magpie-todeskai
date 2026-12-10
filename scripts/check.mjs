@@ -114,6 +114,33 @@ ok(/outcome: failures > 0 \? "failed"/.test(indexText), "checkin 部分失败报
 ok(/if \(closed \|\| socket\.readyState !== 1\)/.test(browserText), "connectCdp 关窗后 send 立刻拒（不白等 15s）")
 ok(/let parseOk = true/.test(readFileSync(join(root, "src", "http.mjs"), "utf8")), "http.mjs 字面 null 是合法 JSON，不误判非 JSON")
 
+// 第五轮：JWT 尾巴污染剪枝 / query+fragment 双段 / ack 窗口缓冲 / 磁盘闸顺序与身份收紧 /
+// 目录超时不污染 / 工厂不清 stub / 200006 续期码 / daily 裸「重复」/ usage 三路钳 / 真扣费事件
+const clientText = readFileSync(join(root, "src", "client.mjs"), "utf8")
+const chatText = readFileSync(join(root, "src", "chat.mjs"), "utf8")
+const credentialText = readFileSync(join(root, "src", "credential.mjs"), "utf8")
+const httpText = readFileSync(join(root, "src", "http.mjs"), "utf8")
+const usageText = readFileSync(join(root, "src", "usage.mjs"), "utf8")
+const sessionText = readFileSync(join(root, "src", "session.mjs"), "utf8")
+const automationText = readFileSync(join(root, "src", "automation.mjs"), "utf8")
+const smokeText = readFileSync(join(root, "tools", "smoke.mjs"), "utf8")
+ok(/function cleanJwt\(candidate\)/.test(clientText) && /SIG_BYTES/.test(clientText), "leveldb 直扫 JWT 尾巴污染按算法签名长度剪枝")
+ok(/const fragment = hashAt >= 0 \? parsePairs/.test(credentialText), "credential query/fragment 双段解析（fragment 令牌不丢）")
+ok(/const preAck = \[\]/.test(chatText) && /preAck\.splice\(0\)/.test(chatText), "chat.send→ack 窗口事件缓冲后按 runId 放行")
+ok(/if \(shouldFollowDisk\(tokenExpiryMs\(disk\.token\), tokenExpiryMs\(current\)\)\) \{\s*const resolved = await resolveLoginState/.test(indexText), "磁盘新旧闸在 resolveLoginState（消耗轮换）之前")
+ok(/sameAccount: Boolean\(meta\) && Boolean\(disk\) && meta === disk/.test(indexText), "磁盘身份闸：缺任一边 uid 拒跟随")
+ok(/error\?\.code === "aborted" \|\|/.test(indexText) && /error\?\.status === 499/.test(indexText), "目录自身超时（499/aborted）不写失败缓存")
+ok(/if \(injectedFetch\) configureHttp/.test(indexText), "工厂没注入 fetch 时不清掉已装配 stub")
+ok(/code === 200006/.test(httpText), "业务码 200006 映射 401 交宿主续期")
+ok(/if \(networkError instanceof TodeskError\) throw networkError/.test(httpText), "注入 fetch 抛的 TodeskError 原样透传不重包 502")
+ok(!/今日已领\|already\|重复/.test(indexText), "daily 已领正则不含裸「重复」（节流文案不记已领）")
+ok(/Math\.max\(0, Math\.min\(100, dailyUsedPercentRaw\)\)/.test(usageText), "每日 used 三路统一钳 [0,100]")
+ok(/eventName === "balance\.change"/.test(chatText) && /credit_delta/.test(indexText), "网关真实扣费事件进用量（token 估算标口径）")
+ok(/if \(!user \|\| typeof user !== "object"\)/.test(sessionText), "账号交换路 null-user 守卫")
+ok(/isAuthFailure\(error\)/.test(automationText), "刷对话遇登录态失效立即停（不空转 39 轮）")
+ok(/child\.on\("error"/.test(readFileSync(join(root, "tools", "browser-probe.mjs"), "utf8")), "browser-probe 接 spawn error（坏路径不 uncaughtException）")
+ok(!/results\.push\(\["FAIL", `live/.test(smokeText), "smoke --live 单计数（失败不同时打印 ✗ 和 ✓）")
+
 // ---------- 输出 ----------
 for (const line of oks) console.log(`✓ ${line}`)
 for (const line of problems) console.log(`✗ ${line}`)

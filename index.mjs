@@ -51,6 +51,24 @@ function tokenExpiryMs(token) {
   }
 }
 
+/** 磁盘令牌是否比内存更新：exp 更晚才算；两边都读不出 exp（不透明令牌）时无法比新旧，
+ *  交给身份闸 + resolveLoginState 校验后跟随（第四轮写成严格 > 会让不透明令牌永远不跟随）。 */
+function shouldFollowDisk(diskExp, currentExp) {
+  if (diskExp === 0 && currentExp === 0) return true
+  return diskExp > currentExp
+}
+
+/** 跟随磁盘的两道闸拆成纯函数（零副作用，可在 resolve/轮换之前先判新旧）。
+ *  身份闸收紧：两边 uid 都已知且相等才跟随；缺任一边就拒（防跨账号静默换凭据）。 */
+function diskFollowDecision({ metaUid, diskUid, diskExp, currentExp }) {
+  const meta = metaUid != null && metaUid !== "" ? String(metaUid) : ""
+  const disk = diskUid != null && diskUid !== "" ? String(diskUid) : ""
+  return {
+    newer: shouldFollowDisk(diskExp, currentExp),
+    sameAccount: Boolean(meta) && Boolean(disk) && meta === disk,
+  }
+}
+
 /** 只有这些才算「令牌真的不能用了」；网络/5xx/模型级 403 不该把账号标成已退出（实现在 errors.mjs，WS 路共用） */
 
 function credentialOf(auth) {
@@ -109,8 +127,18 @@ async function catalogFor(token) {
         return live
       }
     } catch (error) {
-      // 取消/超时不写失败缓存（接口可能是好的）；真错误才缓存 30s
-      if (error?.name === "AbortError" || error?.name === "TimeoutError") return fallbackModels()
+      // 取消/超时不写失败缓存（接口可能是好的）；真错误才缓存 30s。
+      // ⚠ http 层把外部 signal abort 转成 TodeskError(499/aborted)，名字不再是 AbortError：
+      //   只认 name 会让 15s 超时污染失败缓存，期间 live 独有模型全误 404。
+      if (
+        error?.name === "AbortError" ||
+        error?.name === "TimeoutError" ||
+        error?.code === "aborted" ||
+        error?.status === 499 ||
+        error?.status === 504
+      ) {
+        return fallbackModels()
+      }
     }
     const fallback = fallbackModels()
     catalogCache.set(token, { at: Date.now(), catalog: fallback, failed: true })
@@ -143,11 +171,19 @@ function resetCatalogCache() {
   catalogInflight.clear()
 }
 
-function usageOfText(promptText, completionText) {
+function usageOfText(promptText, completionText, creditDelta = 0) {
   const estimate = (text) => Math.max(1, Math.ceil(String(text || "").length / 2))
   const promptTokens = estimate(promptText)
   const completionTokens = estimate(completionText)
-  return { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: promptTokens + completionTokens }
+  return {
+    prompt_tokens: promptTokens,
+    completion_tokens: completionTokens,
+    total_tokens: promptTokens + completionTokens,
+    // 上游不给 token 数：这三个是 len/2 估算，标明口径，别被当真实计量记账
+    tokens_estimated: true,
+    // 网关 balance.change 推的真实积分增量（0 = 本轮没收到扣费事件）
+    ...(creditDelta ? { credit_delta: creditDelta } : {}),
+  }
 }
 
 // 登录收口：任何一条登录路拿到的 {token, refreshToken} 都必须先过 /aiApi/user/get 校验
@@ -184,8 +220,11 @@ async function completeLogin(found, note = "") {
 export const TodeskPlugin = async (context = {}, pluginOptions) => {
   const rawOptions = pluginOptions && typeof pluginOptions === "object" ? pluginOptions : {}
   const magpieBridge = context?.magpie
-  // 宿主注入的 fetch 优先（Bun 宿主启动时固化了代理/CA 环境，插件自己用全局 fetch 会绕开）
-  configureHttp({ fetch: context?.fetch ?? pluginOptions?.fetch })
+  // 宿主注入的 fetch 优先（Bun 宿主启动时固化了代理/CA 环境，插件自己用全局 fetch 会绕开）。
+  // ⚠ 没注入时不要 configureHttp({fetch:undefined})：那会把测试/前一次装配的 stub 清成 null，
+  //   离线用例偷偷真出网（第五轮实测 round3/round4 多处 globalFetchHits=1）。
+  const injectedFetch = context?.fetch ?? pluginOptions?.fetch
+  if (injectedFetch) configureHttp({ fetch: injectedFetch })
 
   return {
     async config(providerConfig) {
@@ -545,7 +584,7 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
                   created: Math.floor(Date.now() / 1000),
                   model: modelId || PROVIDER,
                   choices: [{ index: 0, message: { role: "assistant", content: turn.text }, finish_reason: turn.truncated ? "length" : "stop" }],
-                  usage: usageOfText(JSON.stringify(body.messages || []), turn.text),
+                  usage: usageOfText(JSON.stringify(body.messages || []), turn.text, turn.creditDelta),
                 })
               } catch (errorObject) {
                 return errorResponse(errorObject)
@@ -641,7 +680,7 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
                       created,
                       model: modelId || PROVIDER,
                       choices: [],
-                      usage: usageOfText(JSON.stringify(body.messages || []), turn.text),
+                      usage: usageOfText(JSON.stringify(body.messages || []), turn.text, turn.creditDelta),
                     })}\n\n`,
                   )
                   write("data: [DONE]\n\n")
@@ -694,28 +733,31 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
         try {
           const disk = readFromClientDisk()
           if (disk.token && disk.token !== current) {
-            const resolved = await resolveLoginState({ token: disk.token, refreshToken: disk.refreshToken })
-            // ⚠ 跟随前两道闸：① 身份必须同账号（客户端登了别的账号时不能把 A 的凭据静默换成 B）；
-            //   ② 盘上令牌必须更新（exp 更旧的未过期令牌不能覆盖内存里更新的）。
-            const diskUid = resolved.user?.uid != null ? String(resolved.user.uid) : ""
-            const sameAccount = !meta.uid || !diskUid || diskUid === String(meta.uid)
-            const newer = tokenExpiryMs(disk.token) > tokenExpiryMs(current)
-            if (resolved.ok && sameAccount && newer) {
-              const label = accountLabel(resolved.user) || meta.label
-              return {
-                access: resolved.token,
-                key: resolved.token,
-                ...(resolved.refreshToken ? { refresh: resolved.refreshToken } : {}),
-                expires: tokenExpiryMs(resolved.token),
-                accountId: label,
-                metadata: {
-                  ...meta,
-                  label,
-                  state: "verified",
-                  ...(diskUid ? { uid: diskUid } : {}),
-                  ...(resolved.refreshToken ? { refreshToken: resolved.refreshToken } : {}),
-                  note: "（客户端令牌已更新，自动跟随）",
-                },
+            // ⚠ 新旧闸必须在 resolveLoginState **之前**：resolve 会消耗 refresh 轮换（不可逆），
+            //   先校验再比 exp 会把刚轮换出来的好凭据丢弃，路②再拿已作废的旧 refresh 必 200007 → 账号判死。
+            if (shouldFollowDisk(tokenExpiryMs(disk.token), tokenExpiryMs(current))) {
+              const resolved = await resolveLoginState({ token: disk.token, refreshToken: disk.refreshToken })
+              // 身份闸收紧：两边 uid 都已知且相等才跟随；缺任一边就无法排除「客户端登了别的账号」，
+              // 宁可不跟随（路②仍能续期），也不把 A 的凭据静默换成 B。
+              const diskUid = resolved.user?.uid != null ? String(resolved.user.uid) : ""
+              const sameAccount = diskFollowDecision({ metaUid: meta.uid, diskUid, diskExp: 0, currentExp: 0 }).sameAccount
+              if (resolved.ok && sameAccount) {
+                const label = accountLabel(resolved.user) || meta.label
+                return {
+                  access: resolved.token,
+                  key: resolved.token,
+                  ...(resolved.refreshToken ? { refresh: resolved.refreshToken } : {}),
+                  expires: tokenExpiryMs(resolved.token),
+                  accountId: label,
+                  metadata: {
+                    ...meta,
+                    label,
+                    state: "verified",
+                    ...(diskUid ? { uid: diskUid } : {}),
+                    ...(resolved.refreshToken ? { refreshToken: resolved.refreshToken } : {}),
+                    note: "（客户端令牌已更新，自动跟随）",
+                  },
+                }
               }
             }
           }
@@ -843,7 +885,7 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
                 notes.push(`签到失败：${String(data?.error || data?.msg || "上游报 success=false").slice(0, 60)}`)
               } else {
                 // ⚠ 只有真的报了数字才加；以前默认 +100，签到给 20/50 的时候也会报成 100
-                const points = Number(data?.points ?? data?.credit ?? data?.reward ?? NaN)
+                const points = Number(data?.points ?? data?.data?.points ?? data?.credit ?? data?.reward ?? NaN)
                 if (Number.isFinite(points) && points > 0) {
                   claimedCredit += points
                   notes.push(`签到 +${points}`)
@@ -860,7 +902,8 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
             try {
               const daily = await claimDaily({ token })
               const dailyData = daily?.result || daily?.data || daily || {}
-              const alreadyDaily = /今日已领|already|重复/i.test(
+              // ⚠ 别认裸「重复」：节流文案「系统繁忙，请勿重复提交」会被记成「已领过」，当天永久跳过
+              const alreadyDaily = /今日已领|已领取|already\s*(claimed|checked|received|signed)/i.test(
                 String(daily?.error || dailyData?.error || dailyData?.msg || ""),
               )
               if (daily?.ok === false) {
@@ -985,6 +1028,9 @@ export const _internal = {
   flagOf,
   catalogFor,
   resetCatalogCache,
+  shouldFollowDisk,
+  diskFollowDecision,
+  tokenExpiryMs,
   completeLogin,
   successFromResolved,
   parsePastedLogin,

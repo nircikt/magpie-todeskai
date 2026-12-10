@@ -135,7 +135,9 @@ test("checkin 已签到时返回 done/claimed 而不是 failed", async () => {
   })
   try {
     const result = await plugin.auth.checkin(async () => ({ key: TOKEN }))
-    assert.ok(["claimed", "done"].includes(result.outcome), JSON.stringify(result))
+    // 收紧：已签到且没领到积分必须是 done；放行 claimed 会让「谎报 credit」的回归测不出
+    assert.equal(result.outcome, "done", JSON.stringify(result))
+    assert.equal(result.credit, undefined, JSON.stringify(result))
   } finally {
     delete globalThis.fetch
   }

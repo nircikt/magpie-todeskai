@@ -327,7 +327,7 @@ export async function openLoginAndReadToken({
     const stderrChunks = []
     let lastSeen = { keys: [], title: "", href: "", exitCode: "" }
 
-    const cleanup = () => {
+    const cleanup = (keepAlive = false) => {
       settled = true
       // spawn 失败只发 error 不发 exit：靠 exit 清 interval 会永久泄漏（长驻宿主里每 200ms 读一次文件）
       if (activePortTimer) clearInterval(activePortTimer)
@@ -338,16 +338,22 @@ export async function openLoginAndReadToken({
       try {
         child.kill()
       } catch {}
-      const timer = setTimeout(() => {
-        try {
-          rmSync(profileDir, { recursive: true, force: true })
-        } catch {}
-      }, 1500)
-      timer.unref()
+      // 先同步试删：浏览器已退时立刻干净；还握着文件才落延迟重试
+      try {
+        rmSync(profileDir, { recursive: true, force: true })
+      } catch {
+        const timer = setTimeout(() => {
+          try {
+            rmSync(profileDir, { recursive: true, force: true })
+          } catch {}
+        }, 1500)
+        // 失败路保持引用：短命进程（CLI / node --test）1500ms 前就退出会泄漏 profile
+        if (!keepAlive) timer.unref()
+      }
     }
     const fail = (error) => {
       if (settled) return
-      cleanup()
+      cleanup(true)
       reject(error instanceof TodeskError ? error : new TodeskError(String(error?.message || error), { status: 502 }))
     }
 
@@ -456,8 +462,9 @@ export async function openLoginAndReadToken({
           }
         }
       } catch (error) {
-        // 窗口被用户关掉：立刻报「窗口已关闭」，别每轮白等 15s 拖到 300s 超时
-        if (cdp?.closed) {
+        // 窗口被用户关掉：立刻报「窗口已关闭」，别每轮白等 15s 拖到 300s 超时。
+        // CLOSING 但 close 事件未到时 closed 仍 false，send 闸的「连接已关闭」错误也算关窗。
+        if (cdp?.closed || /连接已关闭/.test(String(error?.message || ""))) {
           return fail(new TodeskError("浏览器窗口已关闭，没读到登录态。再点一次登录会重新弹窗。", { status: 499 }))
         }
         // 页面跳转 / 上下文切换时 evaluate 会失败，继续等

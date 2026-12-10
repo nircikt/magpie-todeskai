@@ -98,12 +98,14 @@ export function windowsOf({ balance, quota }) {
   const granted = numberAt(daily, ["granted", "total", "limit"]) ?? numberAt(quota, ["totalQuota", "total", "limit"])
   // 老形状（{remaining,total} 直接放顶层）也要认
   const dailyLeft = numberAt(daily, ["remaining", "left"]) ?? numberAt(quota, ["remaining", "left", "available"])
-  const dailyUsedPercent =
+  const dailyUsedPercentRaw =
     numberAt(daily, ["usedPercentage"]) ??
     // ⚠ 只知总量不知剩余时绝不能算 used=0（percentUsed 会把 null 剩余当满额）：
     //   用尽的每日额度会被当成「全新账号」排到路由队首（积分窗口同款事故的每日版）。
     (dailyLeft !== null ? percentUsed(granted, dailyLeft) : null) ??
-    (numberAt(daily, ["used"]) !== null && granted ? Math.min(100, Math.round(((numberAt(daily, ["used"]) ?? 0) / granted) * 10000) / 100) : null)
+    (numberAt(daily, ["used"]) !== null && granted ? Math.round(((numberAt(daily, ["used"]) ?? 0) / granted) * 10000) / 100 : null)
+  // 三条推算路统一钳 [0,100]：上游 usedPercentage 直通曾报 150、负 used 曾报 -5
+  const dailyUsedPercent = dailyUsedPercentRaw === null ? null : Math.max(0, Math.min(100, dailyUsedPercentRaw))
   // 0/0 的空白额度窗口只是噪声（这个账号就没有每日免费额度）：不显示
   if ((granted !== null && granted > 0) || (dailyLeft !== null && dailyLeft > 0)) {
     windows.push({

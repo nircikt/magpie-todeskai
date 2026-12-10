@@ -233,6 +233,30 @@ export function isTokenish(text) {
  *   - Chromium 的 CRC32C 与我实现的掩码不一致，真文件全 mismatch，直接 break 了。
  * 二进制直扫不依赖这些格式细节，对「找到登录态」这个目标最稳。
  */
+const SIG_BYTES = { HS256: 32, HS384: 48, HS512: 64, RS256: 256, RS384: 256, RS512: 256, ES256: 64, ES384: 96, ES512: 132 }
+
+/** 直扫抠出来的 JWT 尾巴会吃到下一条记录的字节（varint 0x32='2'、'_'、字母都在字符类里）：
+ *  ① 下一字节是 '.' 时段数 >3 → 只取前三段；② 污染并进签名段时按算法期望签名长度往后剪。
+ *  比期望短的签名（测试假签名/真截断）不动——剪短只会造出更废的令牌。 */
+function cleanJwt(candidate) {
+  const parts = String(candidate || "").split(".")
+  if (parts.length < 3) return ""
+  let header
+  try {
+    header = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8"))
+  } catch {
+    header = null
+  }
+  let sig = parts[2]
+  const expect = SIG_BYTES[String(header?.alg || "")]
+  if (expect) {
+    while (sig.length && Buffer.from(sig, "base64url").length > expect) sig = sig.slice(0, -1)
+    if (!sig.length) return ""
+  }
+  const jwt = `${parts[0]}.${parts[1]}.${sig}`
+  return jwt.length > 40 ? jwt : ""
+}
+
 export function extractJwtNearKey(buffer, keyName, { maxGap = 120 } = {}) {
   if (!Buffer.isBuffer(buffer) || !buffer.length) return ""
   const latin1 = buffer.toString("latin1")
@@ -249,8 +273,8 @@ export function extractJwtNearKey(buffer, keyName, { maxGap = 120 } = {}) {
       if (!/ToDesk-Token|Refresh-Token/i.test(gap)) {
         let end = start
         while (end < latin1.length && /[A-Za-z0-9_\-\.]/.test(latin1[end])) end++
-        const jwt = latin1.slice(start, end)
-        if (jwt.split(".").length === 3 && jwt.length > 40) last = jwt
+        const jwt = cleanJwt(latin1.slice(start, end))
+        if (jwt) last = jwt
       }
     }
     index = latin1.indexOf(keyName, index + 1)

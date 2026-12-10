@@ -13,7 +13,7 @@
 
 
 import { readFromClientDisk } from "./client.mjs"
-import { TodeskError, codeOf, isSuccessCode, messageOf } from "./errors.mjs"
+import { TodeskError, codeOf, isAuthFailure, isSuccessCode, messageOf } from "./errors.mjs"
 import { httpFetch, isCreditShortage } from "./http.mjs"
 import { AI_API } from "./context.mjs"
 import { runOpenClawChat } from "./chat.mjs"
@@ -102,6 +102,11 @@ export async function ensureConversations({ token, target = 30, maxNew = 40, sig
       const message = String(error?.message || error)
       if (error?.status === 402 || isCreditShortage(message)) {
         stopReason = "余额不足，已停止刷对话"
+        break
+      }
+      // 令牌失效也别空转：每轮都是一次必 401 的 WS 握手 + 对话
+      if (isAuthFailure(error)) {
+        stopReason = "登录态失效，已停止刷对话"
         break
       }
       // 单轮失败（网络抖动 / 上游限流）继续

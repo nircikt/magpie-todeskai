@@ -3,7 +3,7 @@
 // maxHistory 空白串与非数字形状 / refresh 重试路 null-user / report.total /
 // 粘贴 fragment 与大小写 / leveldb tombstone 跨键拾取 / 每日 used 截断 / 目录取消不污染缓存。
 import assert from "node:assert/strict"
-import test from "node:test"
+import test, { beforeEach } from "node:test"
 
 import { TodeskPlugin, _internal } from "../index.mjs"
 import { configureHttp } from "../src/http.mjs"
@@ -79,6 +79,12 @@ const json = (data, status = 200) =>
 const catalogStub = async () =>
   json([{ modelId: "kimi-k2.7-code", displayName: "Kimi K2.7 Code", display: { consumptionMultiplier: 1 } }])
 configureHttp({ fetch: catalogStub })
+
+// 每个用例前清目录缓存 + 重装离线 stub：上一个用例的 30s 失败缓存/自定义 stub 不得漏进下一个
+beforeEach(() => {
+  _internal.resetCatalogCache()
+  configureHttp({ fetch: catalogStub })
+})
 
 test("reasoning-only 轮次流式不再 200+stop 假成功：SSE 错误帧 502", async () => {
   const plugin = await TodeskPlugin({}, {})

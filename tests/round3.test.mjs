@@ -2,9 +2,9 @@
 // 每日额度 used 守卫 / maxHistory 空串 / 403&404 透传 / 429 命中词 / 跨账号会话缓存 /
 // 前缀大小写 / 粘贴形状 / 上传业务码 / CDP 断连 reject。
 import assert from "node:assert/strict"
-import test from "node:test"
+import test, { beforeEach } from "node:test"
 
-import { TodeskPlugin } from "../index.mjs"
+import { TodeskPlugin, _internal } from "../index.mjs"
 import { configureHttp } from "../src/http.mjs"
 import { request } from "../src/http.mjs"
 import { windowsOf } from "../src/usage.mjs"
@@ -16,6 +16,17 @@ import { uploadFile } from "../src/automation.mjs"
 import { connectCdp } from "../src/browser.mjs"
 
 const TOKEN = "tok_" + "r".repeat(40)
+
+// 离线目录 stub：不装的话 /models 与 chat 装配会偷打真实上游（第五轮实测 globalFetchHits=1）
+const json = (data, status = 200) =>
+  new Response(JSON.stringify({ code: 200, data }), { status, headers: { "content-type": "application/json" } })
+const catalogStub = async () =>
+  json([{ modelId: "kimi-k2.7-code", displayName: "Kimi K2.7 Code", display: { consumptionMultiplier: 1 } }])
+configureHttp({ fetch: catalogStub })
+beforeEach(() => {
+  _internal.resetCatalogCache()
+  configureHttp({ fetch: catalogStub })
+})
 
 // 最小 OpenClaw 网关替身：装到 globalThis.WebSocket 上，loader 走真实装配路
 class GatewayWS {

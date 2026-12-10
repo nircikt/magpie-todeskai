@@ -22,8 +22,8 @@ function check(name, fn) {
 
 async function checkAsync(name, fn) {
   try {
-    await fn()
-    results.push(["ok", name])
+    const detail = await fn()
+    results.push(["ok", detail ? `${name} — ${detail}` : name])
   } catch (error) {
     results.push(["FAIL", `${name} — ${error?.message || error}`])
   }
@@ -116,18 +116,15 @@ if (process.argv.includes("--live")) {
   await checkAsync("live：OpenClaw 网关握手（需要 TODESK_TOKEN）", async () => {
     assert.ok(token, "没给 TODESK_TOKEN")
     const started = Date.now()
-    try {
-      await _internal.runOpenClawChat({
-        token,
-        messages: [{ role: "user", content: "只回答两个字：收到" }],
-        model: "tds-qwen3.8--flash",
-        timeoutMs: 60000,
-        idleTimeoutMs: 45000,
-      })
-      results.push(["ok", `live：对话成功（${Date.now() - started}ms）`])
-    } catch (error) {
-      results.push(["FAIL", `live：${error?.message || error}`])
-    }
+    // 只让 checkAsync 记一次结果：fn 内再 push 会失败时同时打印 ✗ 和 ✓（双计数误导）
+    await _internal.runOpenClawChat({
+      token,
+      messages: [{ role: "user", content: "只回答两个字：收到" }],
+      model: "tds-qwen3.8--flash",
+      timeoutMs: 60000,
+      idleTimeoutMs: 45000,
+    })
+    return `live：对话成功（${Date.now() - started}ms）`
   })
 }
 

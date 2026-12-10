@@ -67,10 +67,14 @@ test("refresh 路①：客户端磁盘令牌更新时直接跟随（漏 import �
     return new Response(JSON.stringify({ code: 200012, msg: "not expired" }), { status: 200 })
   }
   try {
-    const result = await plugin.auth.refresh({ key: TOKEN, access: TOKEN, refresh: "r", metadata: {} })
+    // 身份闸收紧后：metadata 必须带与盘上同账号的 uid 才跟随（第五轮防跨账号换凭据）
+    const result = await plugin.auth.refresh({ key: TOKEN, access: TOKEN, refresh: "r", metadata: { uid: "u9" } })
     assert.equal(result.access, disk.token, "应跟随客户端磁盘里的新令牌")
     assert.equal(result.key, disk.token)
     assert.equal(result.metadata.state, "verified")
+    // 别的账号 uid：不跟随（落到路②，refresh 换不动 → {}）
+    const other = await plugin.auth.refresh({ key: TOKEN, access: TOKEN, refresh: "r", metadata: { uid: "u-other" } })
+    assert.notEqual(other.access, disk.token, "跨账号不得跟随磁盘令牌")
   } finally {
     delete globalThis.fetch
   }

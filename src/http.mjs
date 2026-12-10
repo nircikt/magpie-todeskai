@@ -72,6 +72,8 @@ export async function request(base, path, { token, method = "GET", body, query, 
     //   读失败更不能吞成 ""：那会让 200+空 body 被当成功（登录校验拿到 null user 也报 verified）。
     text = await response.text()
   } catch (networkError) {
+    // 宿主注入的 fetch 可能抛自带状态的 TodeskError（如 499 取消）：原样透传，别重包成 502
+    if (networkError instanceof TodeskError) throw networkError
     // 调用方主动取消 → 499，绝不重试；本地超时 → 504，也不重试（POST 重发=双倍计费）；
     // 只有 GET 的连接层错误才标 retryable（契约：重试只给 GET 一次）。
     if (signal?.aborted) {
@@ -159,8 +161,9 @@ export async function request(base, path, { token, method = "GET", body, query, 
     const code = codeOf(payload)
     if (!isSuccessCode(code)) {
       // 200009 = Client token is invalid or expired（实测 /user/login/token 的报错码），
+      // 200006 = access 过期应续期（web 端拦截器就是拿它触发 refresh 重放），
       // 和 401/200007 一样属于「令牌真的不能用」，其余业务码算上游错（不打死账号）。
-      const authCode = code === 401 || code === 200007 || code === 200009
+      const authCode = code === 401 || code === 200006 || code === 200007 || code === 200009
       const text = messageOf(payload) || `ToDesk 返回 code=${code}`
       const status = authCode ? 401 : isCreditShortage(text) ? 402 : 502
       throw new TodeskError(text, {
@@ -176,5 +179,5 @@ export async function request(base, path, { token, method = "GET", body, query, 
 
 /** 余额 / 积分不够：这既不是账号失效，也不该让上层以为是上游故障 */
 export function isCreditShortage(message) {
-  return /余额不足|积分不足|额度不足|insufficient|no\s*credit|out\s*of\s*credit|quota\s*exceeded/i.test(String(message || ""))
+  return /余额不足|积分不足|额度不足|insufficient\s+(credit|balance|quota|funds)|no\s*credit|out\s*of\s*credit|quota\s*exceeded/i.test(String(message || ""))
 }

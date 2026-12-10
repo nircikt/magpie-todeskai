@@ -15,7 +15,7 @@
 import { readFileSync } from "node:fs"
 import { createHash } from "node:crypto"
 
-import { TodeskError, isAuthMessage, isRateLimitMessage } from "./errors.mjs"
+import { TodeskError, isAuthMessage, isModelLevelMessage, isRateLimitMessage } from "./errors.mjs"
 import { isCreditShortage } from "./http.mjs"
 import { upstreamIdOf } from "./models.mjs"
 
@@ -228,6 +228,11 @@ export async function runOpenClawChat({
     let thinkingTotal = ""
     let useChatStream = false
     let runId = ""
+    // 网关真扣费事件（balance.change {amount:-1}）：token 数上游不给，但积分增量是真的，别丢
+    let creditDelta = 0
+    // chat.send→ack 的 RTT 窗口里 runId 还没登记：先缓冲事件，ack 后按归属放行，
+    // 否则别轮 final 会在窗口内把本轮 resolve 成别轮答案。
+    const preAck = []
     let lastActivity = Date.now()
     let runStarted = false
     let connectStarted = false
@@ -267,7 +272,7 @@ export async function runOpenClawChat({
       if (settled) return
       const text = (useChatStream ? chatText : agentText) || agentText || chatText
       cleanup()
-      resolve({ text, sessionKey, truncated })
+      resolve({ text, sessionKey, truncated, creditDelta })
     }
 
     const onAbort = () => fail(abortError())
@@ -342,18 +347,24 @@ export async function runOpenClawChat({
     }
 
     const statusOfGatewayError = (text) =>
-      isCreditShortage(text) ? 402 : isAuthMessage(text) ? 401 : isRateLimitMessage(text) ? 429 : 502
+      isCreditShortage(text) ? 402 : isAuthMessage(text) ? 401 : isModelLevelMessage(text) ? 403 : isRateLimitMessage(text) ? 429 : 502
     const codeOfGatewayError = (text, fallback) =>
       isCreditShortage(text)
         ? "insufficient_quota"
         : isAuthMessage(text)
           ? "SESSION_EXPIRED"
-          : isRateLimitMessage(text)
-            ? "rate_limit_error"
-            : fallback
+          : isModelLevelMessage(text)
+            ? "model_not_allowed"
+            : isRateLimitMessage(text)
+              ? "rate_limit_error"
+              : fallback
 
     const handleChatEvent = (payload) => {
       if (!payload || typeof payload !== "object") return
+      if (!runStarted) {
+        preAck.push(["chat", payload])
+        return
+      }
       const keyOfEvent = payload.sessionKey
       if (sessionKey && keyOfEvent && keyOfEvent !== sessionKey) return
       // 同会话并发轮次：只认本轮 runId 的事件，别把别轮的字串进来
@@ -403,6 +414,10 @@ export async function runOpenClawChat({
 
     const handleAgentEvent = (payload) => {
       if (!payload || typeof payload !== "object") return
+      if (!runStarted) {
+        preAck.push(["agent", payload])
+        return
+      }
       const data = payload.data || payload
       const stream = String(data.stream || payload.stream || "")
       if (stream && stream !== "assistant") return
@@ -449,6 +464,11 @@ export async function runOpenClawChat({
           code: codeOfGatewayError(text, "upstream_error"),
         })
       }
+      // ack 窗口里缓冲的事件现在按 runId 归属放行（别轮的在这一步被滤掉）
+      for (const [kind, payload] of preAck.splice(0)) {
+        if (kind === "chat") handleChatEvent(payload)
+        else handleAgentEvent(payload)
+      }
     }
 
     const handshake = async () => {
@@ -482,6 +502,11 @@ export async function runOpenClawChat({
         if (eventName === "connect.challenge") return handshake()
         if (eventName === "chat") return handleChatEvent(frame.payload)
         if (eventName === "agent") return handleAgentEvent(frame.payload)
+        if (eventName === "balance.change") {
+          const amount = Number(frame.payload?.amount ?? frame.payload?.delta ?? NaN)
+          if (Number.isFinite(amount)) creditDelta += amount
+          return
+        }
         if (eventName === "session.drain" || eventName === "socket.drain") {
           if (runStarted) fail(new TodeskError("会话被重置或删除，本轮已中断", { status: 502 }))
         }
