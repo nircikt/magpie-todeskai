@@ -33,7 +33,8 @@ test("checkin 从 extra.input 读选项：自动签到开启时领签到", async
       return new Response(JSON.stringify({ code: 0, data: { success: true, points: 100, day: 3 } }), { status: 200 })
     }
     if (path === "/aiApi/user/scores/claim") {
-      return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 })
+      // 第七轮 L7-4：空信封不算领取成功，真实领取带积分
+      return new Response(JSON.stringify({ code: 0, data: { points: 5 } }), { status: 200 })
     }
     return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 })
   }

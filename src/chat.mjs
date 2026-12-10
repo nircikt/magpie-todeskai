@@ -48,7 +48,10 @@ export function textOf(message) {
     return content
       .map((part) => {
         if (typeof part === "string") return part
-        if (part?.type === "text" && typeof part.text === "string") return part.text
+        // ⚠ 与 messages.mjs 的 TEXT_TYPES 对齐：input_text/output_text 也是纯文本块，
+        //   入口放行它们到这里却被丢掉 → 整条消息静默变空、甚至误报 400（第七轮 L-3）
+        const kind = String(part?.type || "")
+        if ((kind === "text" || kind === "input_text" || kind === "output_text") && typeof part.text === "string") return part.text
         return ""
       })
       .filter(Boolean)
@@ -179,7 +182,9 @@ export function textOfChatEvent(payload) {
     }
     const kind = String(block?.type || "")
     if (kind === "thinking" || kind === "reasoning") thinking += String(block?.thinking ?? block?.text ?? "")
-    else if (typeof block?.text === "string") text += block.text
+    // ⚠ 只收文本块（第七轮 B4）：tool_result/image 等块的 .text 是工具输出/图注，
+    //   混进正文会把服务端 agent 的工具产物当模型回答吐给用户
+    else if ((kind === "text" || kind === "" || kind === "input_text" || kind === "output_text") && typeof block?.text === "string") text += block.text
   }
   return { text: direct || text, thinking }
 }
@@ -454,12 +459,20 @@ export async function runOpenClawChat({
       }
 
       chatSendIssued = true
-      const ack = await send("chat.send", {
-        sessionKey,
-        idempotencyKey: crypto.randomUUID(),
-        message: prompt,
-        ...(upstreamModel ? { model: upstreamModel } : {}),
-      })
+      let ack
+      try {
+        ack = await send("chat.send", {
+          sessionKey,
+          idempotencyKey: crypto.randomUUID(),
+          message: prompt,
+          ...(upstreamModel ? { model: upstreamModel } : {}),
+        })
+      } catch (error) {
+        // 缓存会话被网关判死（重启/过期/drain）时清缓存：不清的话同 sessionId
+        // 会拿着死键持续 502 直到 30min TTL（第七轮 B1 探针：换代后 turn2/3/4 全挂）
+        sessionKeys.delete(cacheKeyOf(sessionId, token))
+        throw error
+      }
       runStarted = true
       runId = String(ack?.runId || "")
       lastActivity = Date.now()

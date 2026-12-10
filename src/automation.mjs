@@ -41,14 +41,26 @@ export async function uploadFile({ token, name, buffer, mime, signal, timeoutMs 
     else signal.addEventListener("abort", onAbort, { once: true })
   }
   const timer = setTimeout(() => controller.abort(new Error(`上传超时（${timeoutMs}ms）`)), timeoutMs)
+  // 自卫兜底（第七轮 L-2，与 http.request 同款）：注入 fetch 可能吞掉 abort 永不 settle，
+  // 没有这条赛跑时上传会把每日签到/用量卡按钮整个挂死（实测 timeoutMs=300 仍挂 >2s）。
+  let hungTimer = null
+  const hung = new Promise((_, reject) => {
+    hungTimer = setTimeout(() => reject(new DOMException("上传超时（注入 fetch 吞了取消）", "TimeoutError")), timeoutMs + 100)
+  })
+  hung.catch(() => {})
   try {
-    const response = await httpFetch()(`${AI_API}/upload`, {
-      method: "POST",
-      headers: { authorization: token },
-      body: form,
-      signal: controller.signal,
-    })
-    const text = await response.text()
+    const work = (async () => {
+      const response = await httpFetch()(`${AI_API}/upload`, {
+        method: "POST",
+        headers: { authorization: token },
+        body: form,
+        signal: controller.signal,
+      })
+      const text = await response.text()
+      return [response, text]
+    })()
+    work.catch(() => {}) // 赛跑输掉后的 rejection 不能变成 unhandledRejection
+    const [response, text] = await Promise.race([work, hung])
     if (!response.ok) throw new TodeskError(`上传失败（HTTP ${response.status}）：${text.slice(0, 200)}`, { status: 502 })
     let payload = null
     try {
@@ -61,13 +73,22 @@ export async function uploadFile({ token, name, buffer, mime, signal, timeoutMs 
       const msg = messageOf(payload) || `上传返回 code=${codeOf(payload)}`
       throw new TodeskError(msg, { status: isCreditShortage(msg) ? 402 : 502, code: isCreditShortage(msg) ? "insufficient_quota" : "upstream_error" })
     }
-    return payload?.data || payload
+    // data:null/{} 的空信封不算上传成功（第七轮 L7-4）：没有文件信息就是没确认，
+    // 报 ok:true 会让任务报告把没传上去的文件记成已完成
+    const data = payload?.data ?? payload
+    if (!data || typeof data !== "object" || !(data.key || data.url || data.fileId || data.id)) {
+      throw new TodeskError("上传响应没有文件信息（data 为空或缺 key/url）", { status: 502 })
+    }
+    return data
   } catch (error) {
     if (signal?.aborted) throw new TodeskError("上传被取消", { status: 499, code: "aborted" })
     if (controller.signal.aborted) throw new TodeskError(`上传超时（${timeoutMs}ms）`, { status: 504 })
+    if (error?.name === "TimeoutError") throw new TodeskError(`上传超时（${timeoutMs}ms）：注入 fetch 吞了取消`, { status: 504 })
+    if (error?.name === "AbortError") throw new TodeskError("上传被取消", { status: 499, code: "aborted" })
     throw error instanceof TodeskError ? error : new TodeskError(`上传失败：${String(error?.message || error)}`, { status: 502 })
   } finally {
     clearTimeout(timer)
+    clearTimeout(hungTimer)
     signal?.removeEventListener?.("abort", onAbort)
   }
 }

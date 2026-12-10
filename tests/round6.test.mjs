@@ -304,6 +304,7 @@ test("refresh 路①不消耗盘上 refresh（跨账号/缺 meta.uid 都不轮�
   process.env.LOCALAPPDATA = fakeBase
   process.env.APPDATA = fakeBase
   const calls = []
+  const userGets = []
   configureHttp({
     fetch: async (url, init) => {
       const u = String(url)
@@ -315,6 +316,12 @@ test("refresh 路①不消耗盘上 refresh（跨账号/缺 meta.uid 都不轮�
       }
       if (u.includes("/user/get") && auth === newA) {
         return new Response(JSON.stringify({ code: 200, data: { uid: 1001, nickname: "A" } }), { status: 200, headers: { "content-type": "application/json" } })
+      }
+      // 第七轮测试卫生：diskB 校验必须成功（uid 1002），否则路①在校验步就失败，
+      // 身份闸根本没被走到，这个用例锁不住闸本身（审查 B 项实证空转）
+      if (u.includes("/user/get") && auth === diskB) {
+        userGets.push(auth)
+        return new Response(JSON.stringify({ code: 200, data: { uid: 1002, nickname: "B" } }), { status: 200, headers: { "content-type": "application/json" } })
       }
       return new Response(JSON.stringify({ code: 200006, msg: "access token expired" }), { status: 401, headers: { "content-type": "application/json" } })
     },
@@ -333,6 +340,7 @@ test("refresh 路①不消耗盘上 refresh（跨账号/缺 meta.uid 都不轮�
       assert.ok(!calls.includes(refreshB), "路①消耗了客户端的 refresh 轮换")
       assert.equal(result.access, newA)
     }
+    assert.ok(userGets.includes(diskB), "diskB 校验没成功 → 身份闸没被走到，用例空转")
   } finally {
     process.env.LOCALAPPDATA = oldLocal
     process.env.APPDATA = oldRoam

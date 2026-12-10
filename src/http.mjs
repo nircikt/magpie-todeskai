@@ -59,8 +59,11 @@ export async function request(base, path, { token, method = "GET", body, query, 
   const timer = setTimeout(() => controller.abort(new Error(`请求超时（${timeoutMs}ms）`)), timeoutMs)
   // 自卫兜底：注入 fetch 可能吞掉 abort 永不 settle（超时后 Promise 一直挂）。
   // 跟超时 promise 赛跑，谁先落定用谁（第六轮怀疑项收敛）。
+  // ⚠ 赛跑赢定后必须清掉这个定时器：不清的话每个请求都留一个最长 timeoutMs+100 的
+  //   活定时器，短命进程（CLI/测试）请求 13ms 完成却要白等 30s 才能退出（第七轮 L-1 实测）。
+  let hungTimer = null
   const hung = new Promise((_, reject) => {
-    setTimeout(() => reject(new DOMException("请求超时（注入 fetch 吞了取消）", "TimeoutError")), timeoutMs + 100)
+    hungTimer = setTimeout(() => reject(new DOMException("请求超时（注入 fetch 吞了取消）", "TimeoutError")), timeoutMs + 100)
   })
   hung.catch(() => {}) // 赛跑赢定后这条 reject 不能变成 unhandledRejection
 
@@ -102,6 +105,7 @@ export async function request(base, path, { token, method = "GET", body, query, 
     })
   } finally {
     clearTimeout(timer)
+    clearTimeout(hungTimer)
     signal?.removeEventListener?.("abort", onAbort)
   }
 

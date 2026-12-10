@@ -231,7 +231,7 @@ test("checkin：200 信封 success:false 但 msg 今日已领取 → 已签到�
       const path = String(url)
       const data = path.includes("/signin/claim")
         ? { success: false, msg: "今日已领取" }
-        : { points: 0 }
+        : { points: 0, msg: "今日已领取" } // 第七轮 L7-4：裸 points:0 不再算确认，已领带文案
       return new Response(JSON.stringify({ code: 200, data }), { status: 200, headers: { "content-type": "application/json" } })
     },
   })

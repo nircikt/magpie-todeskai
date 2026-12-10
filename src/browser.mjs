@@ -323,18 +323,51 @@ export async function openLoginAndReadToken({
     let browserWs = ""
     let cdp = null
     let activePortTimer = null
+    let pollTimer = null
     let onAbortSignal = null
     const stderrChunks = []
     let lastSeen = { keys: [], title: "", href: "", exitCode: "" }
+
+    // 先礼后兵：CDP Browser.close 让**真实浏览器进程**整体退出。child.kill 只杀 spawn 到的
+    // launcher（Windows 上它常已先退），真实浏览器还活着时 rmSync 必 EBUSY → profile 泄漏 +
+    // 孤儿浏览器进程（2026-12-06 实测留下 4 个 magpie-todeskai-browser-* 目录，第七轮 L-4）。
+    const sendBrowserClose = () => {
+      try {
+        if (cdp && !cdp.closed) {
+          cdp.send("Browser.close").catch(() => {})
+          return true
+        }
+      } catch {}
+      return false
+    }
+    const closeBrowserGracefully = async () => {
+      if (!cdp || cdp.closed) return
+      // 赛跑定时器赢定后要清：不清的话短命进程白活 ≤2.5s（与第七轮 L-1 同类）
+      let graceTimer = null
+      try {
+        await Promise.race([
+          cdp.send("Browser.close"),
+          new Promise((resolve) => {
+            graceTimer = setTimeout(resolve, 2500)
+          }),
+        ])
+      } catch {}
+      clearTimeout(graceTimer)
+    }
 
     const cleanup = (keepAlive = false) => {
       settled = true
       // spawn 失败只发 error 不发 exit：靠 exit 清 interval 会永久泄漏（长驻宿主里每 200ms 读一次文件）
       if (activePortTimer) clearInterval(activePortTimer)
+      // poll 链的 setTimeout 也要清：不清的话收尾后还会白醒一次（最长 pollMs），短命进程多活 2s
+      if (pollTimer) clearTimeout(pollTimer)
       if (onAbortSignal) signal?.removeEventListener?.("abort", onAbortSignal)
-      try {
-        cdp?.close()
-      } catch {}
+      // 失败路尽力发 Browser.close（成功路已在 cleanup 前 await 过）；发不出去才直接关 socket
+      if (!sendBrowserClose()) {
+        try {
+          cdp?.close()
+        } catch {}
+      }
       try {
         child.kill()
       } catch {}
@@ -417,29 +450,39 @@ export async function openLoginAndReadToken({
             ),
           )
         }
-        return setTimeout(poll, 400)
+        pollTimer = setTimeout(poll, 400); return
       }
 
       // 2) 找 page target 并连上（连 browser target 拿不到 Runtime.evaluate）
       if (!cdp) {
         const pageWs = await findPageTarget(httpEndpointOf(browserWs))
+        // 取消可能落在 findPageTarget 在途时：cleanup 先跑（那时 cdp 还是 null），
+        // 这里不复查就会给 cdp 赋一个再也没人关的连接（第七轮 L7-3 孤儿连接实证）
+        if (settled) return
         if (!pageWs) {
           if (Date.now() - startedAt > 25000) {
             return fail(new TodeskError("浏览器里没找到页面 target（调试端口起来了但页面没加载）。重试一次，或改用其它登录方式。", { status: 500 }))
           }
-          return setTimeout(poll, 500)
+          pollTimer = setTimeout(poll, 500); return
         }
         try {
           cdp = await connectCdp(pageWs)
         } catch (error) {
           return fail(new TodeskError(`CDP 连接失败：${error?.message || error}`, { status: 500 }))
         }
-        return setTimeout(poll, 800)
+        if (settled) {
+          try {
+            cdp?.close()
+          } catch {}
+          return
+        }
+        pollTimer = setTimeout(poll, 800); return
       }
 
       // 3) 轮询 localStorage
       try {
         const result = await cdp.send("Runtime.evaluate", { expression, returnByValue: true })
+        if (settled) return
         const value = result?.result?.value
         if (typeof value === "string") {
           const snapshot = JSON.parse(value)
@@ -456,6 +499,10 @@ export async function openLoginAndReadToken({
 
           const token = exactToken || looseToken
           if (token) {
+            // 成功路必须等真实浏览器退出再删 profile：fire-and-forget 的话 rmSync 撞 EBUSY，
+            // 1.5s 重试定时器又是 unref 的，短命进程先退出 → 目录照样泄漏（第七轮 L-4）
+            await closeBrowserGracefully()
+            if (settled) return
             cleanup()
             // ⚠ 这里是在 new Promise 的执行器里，用 return 值会被丢掉；必须 resolve
             return resolve({ token, refreshToken: exactRefresh || looseRefresh, keys: lastSeen.keys })
@@ -479,7 +526,7 @@ export async function openLoginAndReadToken({
           ),
         )
       }
-      setTimeout(poll, pollMs)
+      pollTimer = setTimeout(poll, pollMs)
     }
 
     poll()

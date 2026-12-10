@@ -141,12 +141,32 @@ test("出过字后 idle 超时：半截回答标 truncated 交回（与 close �
       const turn = await runOpenClawChat({
         token: TOKEN,
         messages: [{ role: "user", content: "hi" }],
-        timeoutMs: 5000,
+        // ⚠ idleWatch 每 5s 才 tick 一次：timeoutMs 必须明显大于 5000，否则 totalTimer
+        //   先触发，这个用例锁的是 total 路而不是 idle 路（第七轮 C7-3 变异实证假绿）
+        timeoutMs: 12000,
         idleTimeoutMs: 300,
         openSocket: (url) => new GatewayWS(url),
       })
       assert.equal(turn.text, "半截")
       assert.equal(turn.truncated, true)
+    },
+  )
+})
+
+test("一个字没出过时 idle 超时：504 且文案是 idle 路（锁 idleWatch 分支本身）", async () => {
+  await withGateway(
+    { events: [] },
+    async () => {
+      await assert.rejects(
+        runOpenClawChat({
+          token: TOKEN,
+          messages: [{ role: "user", content: "hi" }],
+          timeoutMs: 12000,
+          idleTimeoutMs: 300,
+          openSocket: (url) => new GatewayWS(url),
+        }),
+        (error) => error.status === 504 && /没有新内容/.test(error.message),
+      )
     },
   )
 })

@@ -1,5 +1,55 @@
 # Changelog
 
+## 0.17.0 — 2026-12-11
+
+第七轮全面自检（两路独立只读审查子代理 `audit7-core` / `audit7-login` + lead 逐行复核 + 本地替身探针，零付费调用）：修 17 处确认 bug（lead 6 + login 路 8 + core 路 3），收敛 5 处怀疑项（死键缓存、选项遮蔽、非文本块混入正文、Browser.close 赛跑定时器、内存扫描零区死循环），补 3 处测试假绿/卫生。门禁 204 测试 / 145 契约断言 / 11 冒烟全绿。
+
+### lead 逐行复核（L-1…L-6）
+
+- **L-1 http.request 赛跑定时器泄漏**：吞取消兜底的 `hung` 定时器（timeoutMs+100）请求完成后不清，短命进程白活最长 30s。实测请求 13ms 完成、进程滞留 389ms → finally 清 `hungTimer`，滞留 0ms。
+- **L-2 uploadFile 无吞取消兜底**：注入 fetch 不认 signal 时上传永久挂死（签到/用量/自动任务全卡）。实测 timeoutMs=300 仍挂 >2s → 加 `Promise.race([work, hung])` 兜底，412ms 落 504，双定时器清理。
+- **L-3 textOf 丢 input_text/output_text 块**：入口 `findNonTextPart` 放行这两种文本块，压平时 `textOf` 只认 `type==="text"` → 整轮内容被丢、空 messages 假 400。实测 turns=0 → 对齐 `messages.mjs TEXT_TYPES`，turns=1 文本保留。
+- **L-4 浏览器收尾只杀 launcher**：`child.kill()` 杀的是 spawn 到的启动器（Windows 上常已先退），真实浏览器进程成孤儿、profile 被占 EBUSY 删不掉（2026-12-06 遗留 4 个 `magpie-todeskai-browser-*` 目录的根因）。成功路先 await CDP `Browser.close`（≤2.5s）再删档；失败路尽力发 + 保留重试。
+- **L-5 refreshAccessToken 并发双 POST**：refresh_token 轮换不可逆，两个并发请求各发一次 POST → 第二次必 200007、第一次的新凭据可能从未落库。实测并发 2 次 POST → 同 refreshToken 单飞共享在途 Promise，1 次 POST 两边同结果；落定即删，后续真重试仍发新 POST。
+- **L-6 poll 链 setTimeout 收尾不清**：浏览器登录轮询的定时器在 cleanup 后还会白醒一次（最长 pollMs）。`pollTimer` 随 cleanup 清理。
+
+### login/凭据路独立审查（L7-1…L7-8）
+
+- **L7-1（P2）单飞共享首调用方 signal**：L-5 新加的单飞若继承第一个调用方的 signal，一方取消会 abort 共享 POST，没取消的另一方拿 499 而服务端可能已轮换 → 旧 refresh 重试必死。共享 POST 只挂自己的超时，各调用方的取消只 race 本地等待。探针：取消方 499、未取消方仍拿新凭据、posts=1。
+- **L7-2（P2）跨 log token/refresh 错配串账号**：最新 log 只有 B 的 access（B 的 refresh 已压进 `.ldb` 扫不到），旧 log 有 A 的 refresh → 配成 B_access+A_refresh；身份闸只验 access uid 拦不住。refresh 只认提供 token 的那份 log，宁缺毋串。探针：tokenIsB=true、refreshIsForeignA=false。
+- **L7-3（P3）取消后 connectCdp 孤儿连接**：取消落在 findPageTarget 在途时 cleanup 先跑（cdp 还是 null），poll 恢复后给 cdp 赋一个再也没人关的 WebSocket。每个 await 后复查 settled。探针：取消后孤儿连接 1 → 0。
+- **L7-4（P2）daily/signin/upload 空信封假成功**：`{code:0,data:null}` 被记 ok:true → magpie 当天记已完成不再重试。新增 `claimConfirmed`（正向积分/success 标志/幂等已领文案才算确认），上传要有 key/url/fileId/id 才算成功。
+- **L7-5（P3）tasklist 会话号当 PID**：全局正则把 `"Console","1"` 的会话号也当 PID，幻影 PID 进内存扫描白跑必败的 OpenProcess。按行锚定前两字段。探针：旧 546 个「PID」含 274 幻影 → 新 273 个真 PID。
+- **L7-6（P3）waitForClientToken 取消等满 poll 周期**：sleep 不认 abort，取消延迟最长 pollMs。睡眠与 abort 监听 race。探针：取消延迟 1501ms → 100ms。
+- **L7-7（P3）单引号包裹令牌照收**：stripQuotes 只剥双引号，`'eyJ…'` 带引号入库 → 校验 401 报错难懂。单引号/反引号对称剥。
+- **L7-8（P3）client-jwt 真实客户端用例假绿**：断言全在 try 内被 catch 空吞，废令牌也绿。断言移出 try，只吞读文件错误。
+
+### core 路独立审查（C7-1…C7-3）
+
+- **C7-1（P2）usage 把可续期账号标粘性 expired**：本地 exp 已过但 refresh 还活着时，usage 一律 `signIn:"expired"`（magpie #6078 粘性标记）→ 好账号被永久记「已退出」。对齐 200006 处理：只报错 + note 等续期钩子，不标 expired。
+- **C7-2（P3）未知模型 404 早退泄漏 abort 监听器**：监听器只在 runTurn 的 finally 移除，404 早退绕过 → 长命 signal 上每发一次未知模型请求累积一个闭包（第六轮 P3-6 同款漏点）。404 return 前移除。回归：3 次 404 后 added===removed。
+- **C7-3（P3）round4 idle 用例假绿**：timeoutMs=5000 与 idleWatch 首次 tick 同刻，totalTimer 先触发，用例锁的是 total 路；变异删掉 idleWatch 仍全绿。改 timeoutMs=12000 并新增「无输出 idle 504 文案」用例锁 idleWatch 分支本身。
+
+### 怀疑项收敛（机制已证、真实触发未证，一并加固）
+
+- **B1 死键缓存不 invalidate**：chat.send 失败清掉缓存会话键，下一轮重新 create（探针：网关换代后不再持续 502）。
+- **B2 部分键 extra.input 整份遮蔽 rawOptions**：改合并 `{...rawOptions, ...extra.input}`，用户显式关掉的开关不被绕过。
+- **B4 非文本块 .text 混进正文**：final 只收 text/""/input_text/output_text 块，tool_result/image 的 .text 不再当模型回答。
+- **Browser.close 赛跑定时器赢定不清**：graceTimer 清理（与 L-1 同类）。
+- **内存扫描 RegionSize 0 死循环**：`size <= 0` 即 break。
+
+### 测试卫生
+
+- round6 身份闸用例空转：diskB 校验原先回 401，闸根本没被走到；stub 改回合法 uid 1002，并断言 diskB 校验确实发生。
+- 3 个 checkin 旧用例的 daily 空信封 stub 改为真实形状（带积分/已领文案）——旧 stub 编码的正是 L7-4 的假成功。
+
+### 门禁（0.17.0）
+
+- 测试：204 通过 / 0 失败（第七轮新增 16 个：hung 定时器、上传兜底、input_text、refresh 单飞×2、单飞 signal 隔离、claimConfirmed、上传空信封、引号对称剥、usage 可续期、404 监听器、选项合并、非文本块、死键缓存、idle 无输出 504）。
+- 契约断言：145 通过 / 0 失败（第七轮新增 25 条）。
+- 冒烟：11/11 通过。
+- 残留已知问题见根目录 `KNOWN_ISSUES.md` #171（balance.change 晚于 final 即丢、checkin/action 并发防重入、scanClientMemory maxBuffer/临时目录、.ldb 不扫）。
+
 ## 0.16.0 — 2026-12-11
 
 第六轮全面自检（两路独立只读审查子代理 `audit6-auth` / `audit6-stream` + lead 逐行复核 + 本地替身探针，零付费调用）：修 12 处确认 bug（含 cleanJwt 整除算法残留、磁盘跟随双 POST 打死续期、WS 429 缺积分命中词、tombstone 拾别站令牌、fragment 剥令牌等 P2 与 P3 级），收敛 3 处怀疑项（pickId 展示名兜底、注入 fetch 吞取消死等、目录项缺 id）；新增 10 个回归测试。门禁 188 测试 / 120 契约断言 / 11 冒烟全绿。

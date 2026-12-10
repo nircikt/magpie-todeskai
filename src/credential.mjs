@@ -6,7 +6,10 @@ const TOKEN_MIN_LENGTH = 16
 
 function stripQuotes(text) {
   const trimmed = String(text ?? "").trim()
-  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) return trimmed.slice(1, -1)
+  // 单引号/反引号对称剥（第七轮 L7-7）：只剥双引号时 'eyJ…' 会带引号照收，校验 401 报错难懂
+  if (trimmed.length >= 2 && (trimmed.startsWith('"') && trimmed.endsWith('"') || trimmed.startsWith("'") && trimmed.endsWith("'") || trimmed.startsWith("`") && trimmed.endsWith("`"))) {
+    return trimmed.slice(1, -1)
+  }
   return trimmed
 }
 

@@ -148,6 +148,41 @@ ok(/isAuthFailure\(error\)/.test(automationText), "刷对话遇登录态失效�
 ok(/child\.on\("error"/.test(readFileSync(join(root, "tools", "browser-probe.mjs"), "utf8")), "browser-probe 接 spawn error（坏路径不 uncaughtException）")
 ok(!/results\.push\(\["FAIL", `live/.test(smokeText), "smoke --live 单计数（失败不同时打印 ✗ 和 ✓）")
 
+// 第七轮：hung 定时器清理 / 上传吞取消兜底 / input_text 对齐 / refresh 单飞 / 浏览器 Browser.close / poll 定时器
+const apiText = readFileSync(join(root, "src", "api.mjs"), "utf8")
+ok(/clearTimeout\(hungTimer\)/.test(httpText) && /let hungTimer = null/.test(httpText), "http request 赛跑定时器在 finally 清理（不留 30s 活定时器）")
+ok(/Promise\.race\(\[work, hung\]\)/.test(automationText) && /hungTimer/.test(automationText), "上传路有吞取消赛跑兜底（timeoutMs+100 落 504）")
+ok(/error\?\.name === "TimeoutError"\)/.test(automationText), "上传兜底 TimeoutError 映射 504")
+ok(/input_text/.test(chatText), "textOf 认 input_text/output_text（与 messages.mjs TEXT_TYPES 对齐）")
+ok(/refreshInflight/.test(apiText) && /refreshInflight\.delete\(key\)/.test(apiText), "refreshAccessToken 同 refreshToken 单飞（并发不双 POST）")
+ok(/sendBrowserClose/.test(browserText) && /Browser\.close/.test(browserText), "浏览器收尾先 CDP Browser.close（child.kill 只杀 launcher）")
+ok(/await closeBrowserGracefully\(\)/.test(browserText) && /if \(settled\) return/.test(browserText), "成功路 await 真浏览器退出后再删 profile")
+ok(/if \(pollTimer\) clearTimeout\(pollTimer\)/.test(browserText), "poll 链 setTimeout 收尾时清理")
+
+// 第七轮两路独立审查确认项：单飞不继承 signal / 同 log 配对 / 取消后孤儿连接 / 领取正向确认 /
+// PID 行锚定 / 等待认取消 / 引号对称剥 / 测试断言不被吞 / usage 可续期不标死 / 404 移除监听 /
+// 死键清缓存 / 选项合并 / 文本块过滤 / 扫描器零区守卫
+const tasksText = readFileSync(join(root, "src", "tasks.mjs"), "utf8")
+const round4Text = readFileSync(join(root, "tests", "round4.test.mjs"), "utf8")
+const clientJwtTestText = readFileSync(join(root, "tests", "client-jwt.test.mjs"), "utf8")
+ok(/task\.catch\(\(\) => \{\}\)/.test(apiText) && /signal\.addEventListener\("abort", onAbort/.test(apiText), "refresh 单飞不继承调用方 signal（一方取消不打断共享 POST）")
+ok(/best\.refreshToken = found\.refreshToken \|\| ""/.test(clientText) && /宁缺毋串/.test(clientText), "磁盘 refresh 只认提供 token 的那份 log（不跨 log 串账号）")
+ok(/if \(settled\) \{\s*try \{\s*cdp\?\.close\(\)/.test(browserText), "取消落在 connectCdp 在途时关掉刚建的连接（孤儿连接守卫）")
+ok(/export function claimConfirmed/.test(tasksText) && /claimConfirmed\(result\)/.test(tasksText), "daily/signin 200 信封要正向确认才算 ok")
+ok(/data\.key \|\| data\.url \|\| data\.fileId \|\| data\.id/.test(automationText), "上传空信封不算成功（要有文件信息）")
+ok(clientText.includes(String.raw`/^"[^"]+","(\d+)"/.exec(line.trim())`), "tasklist PID 按行锚定前两字段（会话号不当 PID）")
+ok(/clearTimeout\(timer\)\s*reject\(new TodeskError\("已取消"/.test(clientText), "waitForClientToken 睡眠认 abort（不等满 poll 周期）")
+ok(/startsWith\("'"\) && trimmed\.endsWith\("'"\)/.test(credentialText), "单引号/反引号包裹对称剥")
+ok(/assert\.match\(found\.token/.test(clientJwtTestText) && !/catch \{\s*\/\/ 客户端没装\/没登录就跳过\s*\}\s*\}\)/.test(clientJwtTestText), "真实客户端用例断言在 try 外（不被 catch 吞成假绿）")
+ok(/isExpired\(normalized\.credential\) && hasRefresh/.test(indexText), "usage 本地过期但可续期不标粘性 expired")
+ok(/outerSignal\?\.removeEventListener\?\.\("abort", onOuterAbort\)\s*return jsonError/.test(indexText), "未知模型 404 早退移除 abort 监听器")
+ok(/sessionKeys\.delete\(cacheKeyOf\(sessionId, token\)\)/.test(chatText), "chat.send 失败清缓存会话键（死键不持续 502）")
+ok(/inputHasKeys \? \{ \.\.\.rawOptions, \.\.\.extra\.input \} : rawOptions/.test(indexText), "部分键 extra.input 与 rawOptions 合并（不整份遮蔽）")
+ok(/kind === "text" \|\| kind === "" \|\| kind === "input_text" \|\| kind === "output_text"/.test(chatText), "final 只收文本块（tool_result/image 的 .text 不混进正文）")
+ok(/if \(size <= 0\) break;/.test(clientText), "内存扫描 RegionSize 0 不死循环")
+ok(/clearTimeout\(graceTimer\)/.test(browserText), "Browser.close 赛跑定时器赢定后清理")
+ok(/timeoutMs: 12000,\s*idleTimeoutMs: 300/.test(round4Text) && /没有新内容/.test(round4Text), "round4 idle 用例真走 idleWatch 分支（timeoutMs>5s tick）")
+
 // ---------- 输出 ----------
 for (const line of oks) console.log(`✓ ${line}`)
 for (const line of problems) console.log(`✗ ${line}`)

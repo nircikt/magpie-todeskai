@@ -3,6 +3,7 @@
 // / balance/history / models/test）已经列进 docs/protocol.md 的接口表，插件里不再保留没人调的壳。
 
 import { AI_API, UC_BASE } from "./context.mjs"
+import { TodeskError } from "./errors.mjs"
 import { request } from "./http.mjs"
 
 // ---------- 账号 ----------
@@ -24,14 +25,36 @@ export async function fetchTasks({ token, signal }) {
 }
 
 // refresh_token 换 token（web 端在 200006 时自动做这件事）。
+// ⚠ 单飞（第七轮 L-5）：refresh_token 轮换不可逆，两个并发请求拿同一条 refresh 各发一次
+//   POST = 第二次必 200007、第一次轮换出的新凭据可能从未落库 → 续期链断。
+//   同一条 refreshToken 的在途 POST 共享同一个 Promise；落定即删，后续真重试仍会发新 POST。
+// ⚠ 共享 POST 绝不继承任何调用方的 signal（第七轮 L7-1）：一方取消会把共享 POST abort，
+//   没取消的另一方拿 499，而服务端可能已轮换 → 新凭据从未交付 → 旧 refresh 重试必死。
+//   各调用方的取消只 race 本地等待，共享 POST 只挂自己的超时。
+const refreshInflight = new Map()
+
 export async function refreshAccessToken({ accessToken, refreshToken, signal }) {
-  return request(AI_API, "/user/refresh_token/update", {
-    method: "POST",
-    body: { oldAccessToken: accessToken, oldRefreshToken: refreshToken },
-    // ⚠ 这个端点也要带当前 access token（实测缺了回「未提供认证令牌」401）
-    token: accessToken,
-    signal,
-    timeoutMs: 20000,
+  const key = String(refreshToken || "")
+  let task = key ? refreshInflight.get(key) : null
+  if (!task) {
+    task = request(AI_API, "/user/refresh_token/update", {
+      method: "POST",
+      body: { oldAccessToken: accessToken, oldRefreshToken: refreshToken },
+      // ⚠ 这个端点也要带当前 access token（实测缺了回「未提供认证令牌」401）
+      token: accessToken,
+      timeoutMs: 20000,
+    }).finally(() => {
+      if (key) refreshInflight.delete(key)
+    })
+    task.catch(() => {}) // 所有调用方都取消时，共享 POST 的 rejection 不能变 unhandledRejection
+    if (key) refreshInflight.set(key, task)
+  }
+  if (!signal) return task
+  if (signal.aborted) throw new TodeskError("请求被取消", { status: 499, code: "aborted" })
+  return await new Promise((resolve, reject) => {
+    const onAbort = () => reject(new TodeskError("请求被取消", { status: 499, code: "aborted" }))
+    signal.addEventListener("abort", onAbort, { once: true })
+    task.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort))
   })
 }
 

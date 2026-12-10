@@ -26,6 +26,8 @@ magpie plugin login todeskai        # 粘一条访问令牌
 
 ⚠ **0.16.0 自检修复**：cleanJwt 按字符数剪签名（HS384/ES384/ES512 不再残留污染字符，补实测客户端非标准 alg HSb56）；磁盘跟随过期链只发一次 refresh POST（不再因二次 POST 必 200007 而断续期）；WS 路 429 补积分命中词（宿主不再把限流当指数重试打雪崩）；leveldb tombstone 不再拾别站令牌；粘贴 fragment 令牌不再被剥掉；`Insufficient account balance` 等英文余额写法识别；浏览器探针清理先关 CDP 再删档；findBrowser 不再缓存「找不到」；outerSignal 监听器随请求释放；目录项缺 id 不再拿展示名当上游 id；注入 fetch 吞取消时超时兜底 504。详见 CHANGELOG 0.16.0 与 docs/AUDIT.md §十四。
 
+⚠ **0.17.0 自检修复**：http/上传的吞取消兜底定时器不再泄漏（短命进程不白活）；`input_text`/`output_text` 块不再被压平丢弃；浏览器收尾先 CDP `Browser.close` 再删 profile（不再留孤儿浏览器进程）；refresh 并发单飞且不继承调用方取消（轮换不被打断）；磁盘 refresh 只认同 log 配对（不跨账号串凭据）；签到/每日/上传空信封不再假成功；usage 对「过期但可续期」账号不标粘性 expired；未知模型 404 早退也释放 abort 监听器；死会话键失败即清；部分键选项合并而不整份遮蔽；final 只收文本块。详见 CHANGELOG 0.17.0 与 docs/AUDIT.md §十五。
+
 ⚠ **0.14.0 自检修复**：reasoning-only（只思考不说话）轮次流式不再 200+`stop` 假成功，改 SSE 错误帧 502；模型级/订阅级拒绝文案不再误判 401 打死账号；checkin 部分失败报 failed 让 magpie 当天重试（已领项幂等）；出过字后超时返回半截并标 `length`（与断线路一致）；429 透传上游 `Retry-After`。详见 CHANGELOG 0.14.0 与 docs/AUDIT.md §十二。
 
 ⚠ **0.13.0 行为变更（OpenAI 语义对齐）**：省略 `stream` 现在返回普通 JSON（要 SSE 请显式 `stream:true`）；缺 `model` 字段返回 400；**未知模型 id 返回 404**（实测上游对未知 id 不报错、照跑默认模型并扣它的积分，故发送前对照目录拒掉）；上游中途断线拿到的半截回答 `finish_reason` 为 `length`（不再伪装 `stop`）；流式请求在上游首字节前失败（鉴权/余额/限流）直接返回真实 HTTP 状态码，不再包成 200 SSE。magpie 网关自身总是带 `stream:true`，不受默认值变更影响。

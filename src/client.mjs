@@ -347,13 +347,15 @@ export function readFromClientDisk() {
       // 兜底：用 WriteBatch 解析（某些版本编码不同）
       found = tokensFromPairs(parseLeveldbLog(buffer))
     }
-    if (found.token || found.refreshToken) {
-      if (!best.token && found.token) {
-        best.token = found.token
-        best.source = logPath // source 跟 token 走：CLI 打印的来源才是真来源
-      }
-      if (!best.refreshToken && found.refreshToken) best.refreshToken = found.refreshToken
-      if (!best.source) best.source = logPath
+    if (found.token && !best.token) {
+      best.token = found.token
+      best.source = logPath // source 跟 token 走：CLI 打印的来源才是真来源
+      // ⚠ refresh 只认提供 token 的这份 log（第七轮 L7-2）：跨 log 配对会把旧账号 A 的
+      //   refresh 配给新账号 B 的 access（B 的 refresh 可能已压进 .ldb 扫不到），
+      //   身份闸只验 access uid 拦不住 → 续期串到 A 或 200007 打死 B。这份 log 没有就留空，宁缺毋串。
+      best.refreshToken = found.refreshToken || ""
+      seen.push(logPath)
+      break
     }
     seen.push(logPath)
   }
@@ -371,7 +373,24 @@ export async function waitForClientToken({ timeoutMs = 300000, pollMs = 2000, si
     if (signal?.aborted) throw new TodeskError("已取消", { status: 499 })
     last = readFromClientDisk()
     if (last.token) return last
-    await new Promise((resolve) => setTimeout(resolve, pollMs))
+    // 取消落在睡眠里也要立刻抛（第七轮 L7-6）：不等满一个 poll 周期再查 signal
+    await new Promise((resolve, reject) => {
+      const onAbort = () => {
+        clearTimeout(timer)
+        reject(new TodeskError("已取消", { status: 499, code: "aborted" }))
+      }
+      const timer = setTimeout(() => {
+        signal?.removeEventListener?.("abort", onAbort)
+        resolve()
+      }, pollMs)
+      if (signal) {
+        if (signal.aborted) {
+          clearTimeout(timer)
+          return reject(new TodeskError("已取消", { status: 499, code: "aborted" }))
+        }
+        signal.addEventListener("abort", onAbort, { once: true })
+      }
+    })
   }
   throw new TodeskError(
     `等了 ${Math.round(timeoutMs / 1000)} 秒没读到客户端登录态。确认 ToDesk AI 客户端已登录（微信扫码 / 手机号都行），再点一次登录。`,
@@ -430,7 +449,12 @@ export async function findClientPids({ timeoutMs = 10_000 } = {}) {
         windowsHide: true,
         timeout: timeoutMs,
       })
-      for (const match of String(stdout || "").matchAll(/"[^"]+","(\d+)"/g)) pids.push(Number(match[1]))
+      // ⚠ 按行锚定前两字段（第七轮 L7-5）：全局正则会把 "Console","1" 的会话号当 PID，
+      //   幻影 PID 1 进内存扫描白跑一次必败的 OpenProcess。
+      for (const line of String(stdout || "").split(/\r?\n/)) {
+        const match = /^"[^"]+","(\d+)"/.exec(line.trim())
+        if (match) pids.push(Number(match[1]))
+      }
     } catch {
       // 没装 / 没跑 / tasklist 超时
     }
@@ -523,6 +547,7 @@ public class TodeskMemScan
         while (VirtualQueryEx(h, new IntPtr(addr), ref mbi, Marshal.SizeOf(typeof(MBI))) != 0)
         {
             long size = (long)mbi.RegionSize;
+            if (size <= 0) break; // RegionSize 0 时 addr+=size 会死循环（第七轮防御）
             if (mbi.State == 0x1000 && size > 0 && size < MAX_REGION && Readable(mbi.Protect))
             {
                 byte[] buf = new byte[size];

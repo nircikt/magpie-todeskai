@@ -550,6 +550,9 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
             const catalog = await catalogFor(token)
             const catalogKey = catalog[modelId] ? modelId : exposedId(upstreamIdOf(modelId))
             if (!catalog[catalogKey]) {
+              // 404 早退不进 runTurn 的 finally：监听器要在这里移除，否则长命 outerSignal
+              // 上每发一次未知模型请求就累积一个闭包（第七轮 C7-2，第六轮 P3-6 同款漏点）
+              outerSignal?.removeEventListener?.("abort", onOuterAbort)
               return jsonError(
                 404,
                 `模型 ${modelId} 不在 ToDesk AI 目录里：上游对未知 id 不报错、会照跑默认模型并扣它的积分，` +
@@ -815,8 +818,17 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
       },
 
       async usage(getAuth) {
-        const credentialState = credentialOf(await getAuth())
+        const auth = await getAuth()
+        const credentialState = credentialOf(auth)
         if (!credentialState.ok) {
+          // 本地 exp 已过但 refresh 还活着 ≠ 终局死亡：expired 标记是粘性的（magpie #6078），
+          // 一律标 expired 会把可续期账号永久记「已退出」。对齐 200006 的处理：只报错等续期（第七轮 C7-1）
+          const raw = typeof auth === "string" ? auth : auth?.key || auth?.access || auth?.token || ""
+          const normalized = raw ? normalizeCredential(raw) : null
+          const hasRefresh = Boolean(auth?.refresh || auth?.metadata?.refreshToken || normalized?.credential?.refreshToken)
+          if (normalized?.ok && isExpired(normalized.credential) && hasRefresh) {
+            return { error: "令牌已过期，等待续期钩子换新", note: "access 过期但 refresh 可用：续期后自动恢复" }
+          }
           return { error: "ToDesk AI 令牌不可用，请重新粘贴", signIn: "expired" }
         }
         try {
@@ -862,7 +874,9 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
         // magpie 把插件选项放进 extra.input；空对象时回退到创建插件时的 options。
         // ⚠ 空对象是 truthy，不能直接用 ||，要判一下有没有 key。
         const inputHasKeys = extra?.input && typeof extra.input === "object" && Object.keys(extra.input).length > 0
-        const optionInput = inputHasKeys ? extra.input : rawOptions
+        // 部分键的 extra.input 与 rawOptions 合并而不是整份遮蔽（第七轮 B2）：
+        // 全有全无会让只带 auto_tasks 的 input 把用户显式关掉的 auto_daily_signin 绕过
+        const optionInput = inputHasKeys ? { ...rawOptions, ...extra.input } : rawOptions
         const optionOf = (key, fallback) => {
           const raw = optionInput?.[key]
           return raw === undefined || raw === null ? fallback : raw

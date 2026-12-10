@@ -455,3 +455,53 @@ P3：automation 401 早停；browser-probe spawn error 未接 + profile 泄漏�
 ```
 
 另：全仓扫描无 U+FFFD 乱码残留（本轮修复的两处注释乱码已修正）。
+
+## 十五、第七轮全面自检（0.17.0，2026-12-11）
+
+方法同前：两路**独立只读**审查子代理（`audit7-core` 转发/流式/用量/入口、`audit7-login` 登录/凭据/客户端/浏览器）+ lead 逐行复核 + 本地替身探针。审查期间 lead 的热修并发落盘，两路均对**当前工作树/HEAD 快照**取证并声明基线；确认项逐个修复配回归，疑而未证的机制加固后如实记入 15.4。零付费上游调用。
+
+### 15.1 lead 逐行复核确认（L-1…L-6，全部带前后探针）
+
+| 编号 | 问题 | 修复前 | 修复后 |
+|---|---|---|---|
+| L-1 | `http.request` 吞取消兜底的 hung 定时器（timeoutMs+100）完成后不清 | 请求 13ms 完成，进程滞留 389ms | finally 清 hungTimer，滞留 0ms |
+| L-2 | `uploadFile` 无吞取消兜底，注入 fetch 不认 signal 即永挂 | timeoutMs=300 仍挂 >2000ms | race 兜底 412ms 落 504 |
+| L-3 | `textOf` 只认 `type==="text"`，入口放行的 input_text/output_text 被丢 | turns=0 text="" | turns=1 text="你好\n世界" |
+| L-4 | 浏览器收尾只 `child.kill()`（杀 launcher），真实浏览器孤儿 + profile EBUSY（2026-12-06 遗留 4 目录根因） | 无 Browser.close | 成功路 await CDP Browser.close（≤2.5s）再删档；失败路尽力发+重试 |
+| L-5 | `refreshAccessToken` 并发双 POST（轮换不可逆） | 并发 posts=2 | 单飞 posts=1 同结果；落定即删不吞真重试 |
+| L-6 | poll 链 setTimeout 收尾不清 | 收尾后白醒一次 | pollTimer 随 cleanup 清 |
+
+### 15.2 login 路独立审查确认（L7-1…L7-8）
+
+- **L7-1（P2）单飞继承首调用方 signal**：一方取消 abort 共享 POST，未取消方拿 499 而服务端可能已轮换 → 旧 refresh 重试必 200007/401 打死账号。共享 POST 只挂自身超时，调用方取消只 race 本地等待。探针：取消方 499、未取消方 fulfilled 拿新凭据、posts=1（回归锁定）。
+- **L7-2（P2）跨 log 配对串账号**：B 的 refresh 压进 `.ldb`（只扫 `*.log`）扫不到，旧 log 的 A refresh 补位 → B_access+A_refresh；身份闸只验 access uid 放行。refresh 只认提供 token 的那份 log，宁缺毋串。探针：tokenIsB=true refreshIsForeignA=false refreshEmpty=true。
+- **L7-3（P3）取消后孤儿 CDP 连接**：取消落在 findPageTarget 在途，cleanup 先跑（cdp=null），poll 恢复后建的连接再没人关。每个 await 后复查 settled。替身探针（假 launcher + 延迟 /json/list）：取消后孤儿连接 1 → 0。
+- **L7-4（P2）daily/signin/upload 空信封假成功**：`{code:0,data:null}` 记 ok:true → magpie 当天记已完成不再重试。`claimConfirmed` 要正向积分/success/幂等已领文案；上传要 key/url/fileId/id。回归：data:null → ok:false / 502。
+- **L7-5（P3）tasklist 会话号当 PID**：`"Console","1"` 被全局正则当 PID。按行锚定前两字段。探针：旧 546「PID」含 274 幻影 → 新 273 真 PID（余 1 为 System Idle Process 的真实 PID 0）。
+- **L7-6（P3）waitForClientToken 取消等满 poll 周期**：sleep 与 abort race。探针：1501ms → 100ms。
+- **L7-7（P3）单引号/反引号包裹令牌照收**：对称剥（回归三种包裹）。
+- **L7-8（P3）client-jwt 真实客户端用例假绿**：断言在 try 内被 catch 空吞。断言移出 try，只吞读文件错误。
+
+### 15.3 core 路独立审查确认（C7-1…C7-3）
+
+- **C7-1（P2）usage 粘性 expired 误标**：本地 exp 已过但 refresh 可用时 usage 一律 `signIn:"expired"`（magpie #6078 粘性）→ 可续期账号被永久记「已退出」。第六轮只修了 catch 路 200006，本地短路路漏同款。改：有 refresh 的本地过期只报错 + note 等续期。回归：signIn undefined、note 含「续期」。
+- **C7-2（P3）404 早退泄漏 abort 监听器**：监听器只在 runTurn finally 移除，未知模型 404 早退绕过（第六轮 P3-6 同款换入口）。404 return 前移除。回归：长命 signal 3 次 404 后 added===removed。
+- **C7-3（P3）round4 idle 用例假绿**：timeoutMs=5000 与 idleWatch 首 tick 同刻，totalTimer 先触发；变异删 idleWatch 仍全绿。改 timeoutMs=12000 + 新增无输出 idle 504 文案用例锁分支本身。
+
+### 15.4 怀疑项收敛与仍留疑点
+
+加固（机制已证、真实触发未证）：**B1** chat.send 失败清缓存会话键（死键不持续 502 到 TTL）；**B2** 部分键 extra.input 与 rawOptions 合并（不整份遮蔽用户显式关的开关）；**B4** final 只收文本块（tool_result/image 的 .text 不混进正文）；Browser.close 赛跑 graceTimer 赢定清理；内存扫描 `RegionSize<=0` break。
+
+仍留文档化（未扩大改动）：balance.change 晚于 final 即丢（succeed 即关 socket，真实先后未实测）；checkin+action 同账号并发无防重入锁（跨账号隔离已实证正常）；scanClientMemory 异常路临时目录 EBUSY 泄漏与 maxBuffer 128MB 上限（需真客户端复现）；`.ldb` 不扫（L7-2 已用同 log 配对兜住串账号面）；第六轮 §14.4 各取舍维持。
+
+测试卫生：round6 身份闸用例原 stub 对 diskB 回 401 → 闸没被走到（空转），改回合法 uid 1002 并断言校验确实发生；3 个 checkin 旧用例的 daily 空信封 stub 改为真实形状（旧 stub 编码的正是 L7-4 假成功）。
+
+### 15.5 门禁（0.17.0）
+
+```powershell
+& $node --test              # 204 通过 / 0 失败（第七轮 +16 回归）
+& $node scripts\check.mjs   # 145 通过 / 0 失败（第七轮 +25 断言）
+& $node tools\smoke.mjs     # 11/11 通过
+```
+
+另：全仓 U+FFFD 扫描 clean（本轮自产注释乱码 3 处已修）。

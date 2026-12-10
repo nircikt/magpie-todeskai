@@ -131,7 +131,8 @@ test("checkin 已签到时返回 done/claimed 而不是 failed", async () => {
   const plugin = await TodeskPlugin({}, {})
   mockFetch({
     "/aiApi/user/signin/claim": () => ({ code: 400, message: "今日已领取" }),
-    "/aiApi/user/scores/claim": { data: {} },
+    // 第七轮 L7-4：daily 空信封不再算成功；「已领」的真实形状是带确认文案
+    "/aiApi/user/scores/claim": { data: { msg: "今日已领取" } },
   })
   try {
     const result = await plugin.auth.checkin(async () => ({ key: TOKEN }))

@@ -103,9 +103,27 @@ export async function claimAllTasks({ token, signal, only = [], exclude = [] } =
   }
 }
 
+/** 200 信封要有正向确认才算 ok（第七轮 L7-4）：data:null/{} 无积分、无成功标志 = 未确认。
+ *  误报失败的代价只是宿主当天重试（「今日已领」幂等分支无副作用）；
+ *  误报成功会让 magpie 把当天记成已完成，真失败被永久跳过。 */
+export function claimConfirmed(result) {
+  if (!result || typeof result !== "object") return false
+  if (result.success === true || result.completed === true || result.already_completed === true) return true
+  for (const key of ["points", "credit", "reward", "points_granted"]) {
+    const numeric = Number(result[key])
+    if (Number.isFinite(numeric) && numeric > 0) return true
+  }
+  // 「今日已领」是幂等终态，也算确认（success:false + msg 今日已领取 是真实上游形状）
+  const msg = String(result.msg || result.message || "")
+  return /今日已领|已领取|already\s*(claimed|checked|received|signed)/i.test(msg)
+}
+
 export async function claimDaily({ token, signal }) {
   try {
     const result = await request(AI_API, "/user/scores/claim", { token, method: "POST", signal })
+    if (!claimConfirmed(result)) {
+      return { ok: false, error: String(result?.msg || result?.message || "上游没确认领取（响应无积分/成功标志）"), result }
+    }
     return { ok: true, result }
   } catch (error) {
     return { ok: false, error: String(error?.message || error) }
@@ -115,6 +133,9 @@ export async function claimDaily({ token, signal }) {
 export async function claimSignIn({ token, signal }) {
   try {
     const result = await request(AI_API, "/user/signin/claim", { token, method: "POST", signal })
+    if (!claimConfirmed(result)) {
+      return { ok: false, error: String(result?.msg || result?.message || "上游没确认签到（响应无积分/成功标志）"), result }
+    }
     return { ok: true, result }
   } catch (error) {
     return { ok: false, error: String(error?.message || error) }
