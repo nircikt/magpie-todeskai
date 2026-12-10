@@ -16,6 +16,20 @@ const DEFAULT_HEADERS = Object.freeze({
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
 })
 
+// ⚠ 必须优先用宿主注入的 fetch（magpie 传给插件工厂的 options.fetch）：
+//   Bun 宿主在启动时就固化了代理与证书环境，插件自己拿 globalThis.fetch 会绕开它，
+//   在「需要代理 / 自签 CA」的机器上表现为全部请求 502。没有注入时才退回全局 fetch。
+let injectedFetch = null
+
+export function configureHttp({ fetch: fetchImpl } = {}) {
+  injectedFetch = typeof fetchImpl === "function" ? fetchImpl : null
+  return injectedFetch
+}
+
+export function httpFetch() {
+  return injectedFetch || globalThis.fetch
+}
+
 export function authHeaders(token, extra = {}) {
   return token ? { ...extra, authorization: String(token).replace(/^Bearer\s+/i, "") } : { ...extra }
 }
@@ -46,7 +60,7 @@ export async function request(base, path, { token, method = "GET", body, query, 
 
   let response
   try {
-    response = await fetch(url, {
+    response = await httpFetch()(url, {
       method,
       headers: { ...DEFAULT_HEADERS, ...authHeaders(token), ...(headers || {}) },
       body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
@@ -87,14 +101,23 @@ export async function request(base, path, { token, method = "GET", body, query, 
   if (payload && typeof payload === "object" && !Array.isArray(payload)) {
     const code = codeOf(payload)
     if (!isSuccessCode(code)) {
-      const status = code === 401 || code === 200007 ? 401 : 502
-      throw new TodeskError(messageOf(payload) || `ToDesk 返回 code=${code}`, {
+      // 200009 = Client token is invalid or expired（实测 /user/login/token 的报错码），
+      // 和 401/200007 一样属于「令牌真的不能用」，其余业务码算上游错（不打死账号）。
+      const authCode = code === 401 || code === 200007 || code === 200009
+      const text = messageOf(payload) || `ToDesk 返回 code=${code}`
+      const status = authCode ? 401 : isCreditShortage(text) ? 402 : 502
+      throw new TodeskError(text, {
         status,
-        code: status === 401 ? "SESSION_EXPIRED" : "upstream_error",
+        code: status === 401 ? "SESSION_EXPIRED" : status === 402 ? "insufficient_quota" : "upstream_error",
         business: String(code),
       })
     }
     if ("data" in payload) return payload.data
   }
   return payload
+}
+
+/** 余额 / 积分不够：这既不是账号失效，也不该让上层以为是上游故障 */
+export function isCreditShortage(message) {
+  return /余额不足|积分不足|额度不足|insufficient|no\s*credit|out\s*of\s*credit|quota\s*exceeded/i.test(String(message || ""))
 }

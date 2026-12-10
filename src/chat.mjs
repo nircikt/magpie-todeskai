@@ -85,6 +85,46 @@ export function sessionKeyFor(model = "", sessionId = "") {
   return `magpie-todeskai:${suffix}:${Date.now().toString(36)}:${Math.random().toString(36).slice(2, 8)}`
 }
 
+// 会话键缓存：sessions.create 传进去的 key 会被网关**忽略**，网关自己发
+// `agent:<uid>:<uuid>` 这种 key。以前每轮都拿自己的 key 去建会话 → 每轮都是新会话、
+// 白白多一次 RPC，网关侧还会堆一堆孤儿会话。
+// 实测（2026-12-10）：把上一轮返回的 sessionKey 直接喂给 chat.send 可以复用，
+// 冷启动首字 2124ms → 复用 900ms。
+// ⚠ 但网关**不保留对话历史**（复用会话时模型仍说 «This is a fresh session»），
+//   所以 history 依然要自己发，别指望服务端记忆。
+const SESSION_TTL_MS = 30 * 60_000
+const sessionKeys = new Map()
+
+export function rememberSessionKey(id, key) {
+  const clean = String(id || "")
+  if (!clean || !key) return ""
+  sessionKeys.set(clean, { key: String(key), at: Date.now() })
+  return String(key)
+}
+
+export function cachedSessionKey(id) {
+  const clean = String(id || "")
+  if (!clean) return ""
+  const hit = sessionKeys.get(clean)
+  if (!hit) return ""
+  if (Date.now() - hit.at > SESSION_TTL_MS) {
+    sessionKeys.delete(clean)
+    return ""
+  }
+  return hit.key
+}
+
+export function resetSessionCache() {
+  sessionKeys.clear()
+}
+
+/** 余额 / 积分不够：不是账号失效，也不是上游故障，别让上层当成 502 重试 */
+export function isCreditShortage(message) {
+  return /余额不足|积分不足|额度不足|insufficient|no\s*credit|out\s*of\s*credit|quota\s*exceeded/i.test(
+    String(message || ""),
+  )
+}
+
 const PROTOCOL = 3
 const CLIENT = Object.freeze({ id: "webchat-ui", version: "0.4.0", platform: "web", mode: "webchat" })
 
@@ -247,8 +287,15 @@ export async function runOpenClawChat({
     }
 
     const startTurn = async () => {
-      const created = await send("sessions.create", { key: sessionKeyFor(model, sessionId) })
-      sessionKey = created?.sessionKey || created?.key || ""
+      // 命中缓存就跳过 sessions.create（省一次 RPC + 不再堆孤儿会话）
+      const cached = cachedSessionKey(sessionId)
+      if (cached) {
+        sessionKey = cached
+      } else {
+        const created = await send("sessions.create", { key: sessionKeyFor(model, sessionId) })
+        sessionKey = created?.sessionKey || created?.key || ""
+        rememberSessionKey(sessionId, sessionKey)
+      }
 
       const ack = await send("chat.send", {
         sessionKey,
@@ -259,7 +306,10 @@ export async function runOpenClawChat({
       runStarted = true
       lastActivity = Date.now()
       if (ack?.runStarted === false && ack?.runError) {
-        throw new TodeskError(String(ack.runError), { status: 502 })
+        throw new TodeskError(String(ack.runError), {
+          status: isCreditShortage(ack.runError) ? 402 : 502,
+          code: isCreditShortage(ack.runError) ? "insufficient_quota" : "upstream_error",
+        })
       }
     }
 
@@ -311,10 +361,12 @@ export async function runOpenClawChat({
           pending.delete(frame.id)
           if (frame.ok === false || frame.error) {
             const error = frame.error || {}
+            const text = error.message || `网关拒绝了 ${entry.method}`
+            // 余额不足不是账号失效、也不是上游故障：给 402，让上层显示「去签到/做任务」
             entry.reject(
-              new TodeskError(error.message || `网关拒绝了 ${entry.method}`, {
-                status: 502,
-                code: String(error.code || "upstream_error"),
+              new TodeskError(text, {
+                status: isCreditShortage(text) ? 402 : 502,
+                code: String(error.code || (isCreditShortage(text) ? "insufficient_quota" : "upstream_error")),
               }),
             )
             return

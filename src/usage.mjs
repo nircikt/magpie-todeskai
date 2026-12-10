@@ -1,5 +1,9 @@
 // 用量 / 积分窗口。数据来自 /aiApi/user/balance/summary 与 /users/me/quota。
-// 字段名在 ToDesk 侧未公开，这里按常见写法取，取不到就少显示一项，不编数字。
+//
+// ⚠ 路由铁律（magpie 契约）：厂商报了用量就必须把 used 原样给出。
+//   早先这里恒填 used:0，结果余额 0（用光）的账号在 magpie 眼里是「全新账号」，
+//   请求全被路由过去、全部撞「余额不足」——这就是那个 255/256 误路由事故的翻版。
+//   现在：有 total 就用 (total-remaining)/total 算百分比；确实没有总量才省略 used。
 
 import { PROVIDER_NAME } from "./context.mjs"
 import { fetchBalanceSummary, fetchQuota } from "./api.mjs"
@@ -14,13 +18,45 @@ function numberAt(object, keys) {
   return null
 }
 
-function sumOfCredits(payload) {
+/** 汇总 balance 的明细：{total, remaining}；读不到返回 null（绝不编 0） */
+export function creditsOf(payload) {
   if (payload == null) return null
-  if (Array.isArray(payload)) {
-    const parts = payload.map((entry) => numberAt(entry, ["balance", "remaining", "amount", "credits"]) ?? 0)
-    return parts.length ? parts.reduce((total, part) => total + part, 0) : null
+  const detail = Array.isArray(payload) ? payload : payload.detail ?? payload.data?.detail ?? null
+  if (Array.isArray(detail) && detail.length) {
+    let total = 0
+    let remaining = 0
+    let sawTotal = false
+    let sawRemaining = false
+    for (const entry of detail) {
+      const t = numberAt(entry, ["total", "granted", "amount", "quota"])
+      const r = numberAt(entry, ["remaining", "balance", "left", "available", "credits"])
+      if (t !== null) {
+        total += t
+        sawTotal = true
+      }
+      if (r !== null) {
+        remaining += r
+        sawRemaining = true
+      }
+    }
+    if (sawTotal || sawRemaining) {
+      return { total: sawTotal ? total : null, remaining: sawRemaining ? remaining : null }
+    }
   }
-  return numberAt(payload, ["remaining", "balance", "total", "available", "credits", "left"])
+  if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+    const total = numberAt(payload, ["total", "granted"])
+    const remaining = numberAt(payload, ["remaining", "balance", "available", "credits", "left"])
+    if (total !== null || remaining !== null) return { total, remaining }
+  }
+  return null
+}
+
+function percentUsed(total, remaining) {
+  if (!(total > 0)) return null
+  const left = remaining === null ? total : remaining
+  const used = ((total - left) / total) * 100
+  if (!Number.isFinite(used)) return null
+  return Math.max(0, Math.min(100, Math.round(used * 100) / 100))
 }
 
 export function formatCredits(value) {
@@ -29,35 +65,56 @@ export function formatCredits(value) {
   return String(Math.round(value * 100) / 100)
 }
 
+/** 每日免费额度的重置点：北京时间次日 00:00（quota 是按自然日发的） */
+function nextResetIso(now = Date.now()) {
+  const shanghai = new Date(now + 8 * 3600_000)
+  shanghai.setUTCHours(24, 0, 0, 0)
+  return new Date(shanghai.getTime() - 8 * 3600_000).toISOString()
+}
+
 export function windowsOf({ balance, quota }) {
   const windows = []
 
-  const creditBalance = sumOfCredits(balance)
-  if (creditBalance !== null) {
+  const credits = creditsOf(balance)
+  if (credits) {
+    const { total, remaining } = credits
+    const used = percentUsed(total, remaining)
+    const parts = []
+    if (remaining !== null) parts.push(`剩余 ${formatCredits(remaining)}`)
+    if (total !== null && total > 0) parts.push(`共 ${formatCredits(total)}`)
     windows.push({
       name: "积分",
-      used: 0,
-      amount: creditBalance,
-      limit: null,
+      // 只有真的知道总量才给 used；给了 0 会被当成「没用过」
+      ...(used !== null ? { used, limit: total } : {}),
+      ...(remaining !== null ? { amount: remaining } : {}),
       unit: "积分",
-      display: `剩余 ${formatCredits(creditBalance)} 积分`,
+      display: `${parts.join(" / ")} 积分`.trim(),
     })
   }
 
-  const quotaRemaining = numberAt(quota, ["remaining", "left", "available", "balance", "quota"])
-  const quotaTotal = numberAt(quota, ["total", "limit", "quotaTotal", "max"])
-  if (quotaRemaining !== null || quotaTotal !== null) {
-    const limit = quotaTotal ?? null
-    const amount = quotaRemaining ?? null
-    const usedPercent =
-      limit && amount !== null ? Math.max(0, Math.min(100, Math.round(((limit - amount) / limit) * 10000) / 100)) : 0
+  const daily = quota?.dailyUsage ?? quota?.daily ?? null
+  const granted = numberAt(daily, ["granted", "total", "limit"]) ?? numberAt(quota, ["totalQuota", "total", "limit"])
+  // 老形状（{remaining,total} 直接放顶层）也要认
+  const dailyLeft = numberAt(daily, ["remaining", "left"]) ?? numberAt(quota, ["remaining", "left", "available"])
+  const dailyUsedPercent =
+    numberAt(daily, ["usedPercentage"]) ??
+    percentUsed(granted, dailyLeft) ??
+    (numberAt(daily, ["used"]) !== null && granted ? Math.round(((numberAt(daily, ["used"]) ?? 0) / granted) * 10000) / 100 : null)
+  // 0/0 的空白额度窗口只是噪声（这个账号就没有每日免费额度）：不显示
+  if ((granted !== null && granted > 0) || (dailyLeft !== null && dailyLeft > 0)) {
     windows.push({
-      name: "额度",
-      used: usedPercent,
-      amount: amount ?? 0,
-      limit,
-      unit: "次",
-      display: amount !== null ? `剩余 ${formatCredits(amount)}` : "额度未知",
+      name: "每日免费额度",
+      ...(dailyUsedPercent !== null ? { used: dailyUsedPercent } : {}),
+      ...(granted !== null ? { limit: granted } : {}),
+      ...(dailyLeft !== null ? { amount: dailyLeft } : {}),
+      unit: "点",
+      resetsAt: nextResetIso(),
+      display:
+        granted !== null && dailyLeft !== null
+          ? `${formatCredits(dailyLeft)} / ${formatCredits(granted)} 点`
+          : granted !== null
+            ? `共 ${formatCredits(granted)} 点`
+            : `剩余 ${formatCredits(dailyLeft)} 点`,
     })
   }
 
@@ -71,11 +128,14 @@ export async function readUsage({ token, user, signal }) {
   ])
 
   const label = accountLabel(user) || accountLabel(balance) || ""
-  const plan =
-    user?.vip?.level || user?.memberLevel || user?.vipLevel || user?.plan || PROVIDER_NAME
+  const rawPlan = String(
+    user?.vip?.level || user?.memberLevel || user?.vipLevel || user?.plan || quota?.planName || "",
+  ).trim()
+  // 没有真实套餐名就只显示厂商名，别拼出「ToDesk AI · ToDesk AI」
+  const plan = rawPlan && rawPlan !== PROVIDER_NAME ? `${PROVIDER_NAME} · ${rawPlan}` : PROVIDER_NAME
 
   return {
-    plan: `ToDesk AI · ${String(plan)}`,
+    plan,
     user: label || undefined,
     renew: "manual",
     // ⚠ 不要返回 signIn: "kept"！magpie 的 notePluginLapse 把 "kept" 当无条件空操作，

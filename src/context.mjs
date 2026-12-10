@@ -17,15 +17,18 @@ export const UC_BASE = "https://uc.todeskai.com"
 export const SITE = "https://www.todeskai.com"
 export const GUIDE = `${SITE}/guide`
 
-// 官网 /guide/models 的内置模型表（2026-12-06 抓取）。
+// 静态兜底模型表 —— 必须是 /aiApi/models/available 实测存在的 id
+// （2026-12-10 实测 7 个；旧的官网 /guide 抓取值 glm-5v-turbo-32 / doubao-2.0-pro … 上游已不认，
+//  拿它们当兜底会让在线目录一旦失败就全是 404 死模型）。
+// mult = display.consumptionMultiplier，消耗倍率；积分按 token×倍率扣，选模型差 14 倍成本。
 export const BUILTIN_MODELS = Object.freeze([
-  Object.freeze({ id: "glm-5v-turbo-32", name: "GLM-5V-Turbo 32+", note: "深度思考与代码编排" }),
-  Object.freeze({ id: "qwen-3.5-plus", name: "Qwen 3.5 Plus", note: "复杂代码与终端执行" }),
-  Object.freeze({ id: "kimi-k2.5", name: "Kimi-k2.5", note: "长文本与深度研报" }),
-  Object.freeze({ id: "doubao-2.0-pro", name: "豆包 2.0 Pro", note: "视觉推理与多模态" }),
-  Object.freeze({ id: "minimax-m2.7", name: "MiniMax-M2.7", note: "记忆检索与日常办公" }),
-  Object.freeze({ id: "doubao-2.0-lite", name: "豆包 2.0 Lite", note: "日常助理与高性价比" }),
-  Object.freeze({ id: "step-3.5-flash", name: "step-3.5-flash", note: "高速低成本底座" }),
+  Object.freeze({ id: "deepseek-v4.1-flash", name: "DeepSeek-V4.1-Flash", note: "默认 · 通用对话", mult: 1, score: 45 }),
+  Object.freeze({ id: "glm-5.3-flash", name: "GLM-5.3-Flash", note: "智谱 · 均衡", mult: 0.68, score: 42 }),
+  Object.freeze({ id: "qwen3.8-flash", name: "Qwen3.8-Flash", note: "通义 · 最省积分", mult: 0.46, score: 40 }),
+  Object.freeze({ id: "step-5-preview", name: "Step-5-Preview", note: "阶跃 · 预览", mult: 1.91, score: 44 }),
+  Object.freeze({ id: "glm-5v-turbo", name: "GLM-5V-Turbo", note: "视觉多模态", mult: 4.36, score: 23 }),
+  Object.freeze({ id: "kimi-k2.7-code", name: "Kimi-K2.7-Code", note: "代码专用", mult: 3.52, score: 26 }),
+  Object.freeze({ id: "kimi-k3.1-pro", name: "Kimi-K3.1-Pro", note: "长文本 · 深度推理", mult: 6.43, score: 55 }),
 ])
 
 // 官网 /guide/credits、/guide/pricing 的积分与套餐规则（2026-12-06 抓取）。

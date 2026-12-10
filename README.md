@@ -8,19 +8,39 @@ magpie provider on todeskai
 magpie plugin login todeskai        # 粘一条访问令牌
 ```
 
-![面板](docs/panel.png)
+## 全部操作都在 magpie 原生界面里（没有面板、不用复制命令）
 
-## 积分操作 UI（真按钮）
+插件只提供 hook，magpie 自己渲染成开关和按钮：
 
-侧栏 **插件 → 积分操作** 打开的是一个真正可点的界面（hosted page 本地服务）：
+- **插件选项**（设置 → 插件 → ToDesk AI）：
+  - `auto_daily_signin`（默认开）— 每个北京时间日自动签到 + 领每日积分
+  - `auto_tasks`（默认关）— 顺带跑可自动完成的新手任务
+- **用量卡**：积分窗口按真实消耗算比例（`剩余 84 / 共 3400 积分 · 97.5% 已用`），余额见底时 magpie 会把这个账号排到路由最后，而不是继续往死账号上打
+- **「自动任务领积分」按钮**：Usage 页 / 托盘 / TUI / `magpie quota action todeskai auto-tasks` 都能点
 
-- **当前进度卡**：显示 `1550 / 2600 (60%)`、剩余任务列表，可刷新
-- **开始自动任务**：点一下直接跑上传图片/PDF、对话累积、领可领任务，界面回显「**本次 +N 积分**」和逐项明细
-- **只领每日积分**：单独领每日积分 + 签到（签到开关也仍可在设置里开自动）
+## 模型与消耗倍率
 
-不再需要复制命令去终端。`pointsPort` 选项可改本地服务端口（默认 3488）。
+模型目录来自账号级 `/aiApi/models/available`，拿不到才用静态兜底表。每个模型的 `description` 里带**消耗倍率**和智能分：
 
-原理：magpie 的插件页面是 `connect-src 'none'` 的沙箱，所以 launcher 页跳到插件自己起的 `127.0.0.1` 服务；服务的 `/api/*` 有随机 token + Host/Origin 校验，只服务这个页面。
+| 模型 | 倍率 | 智能分 |
+|---|---|---|
+| `qwen3.8-flash` | ×0.46 | 40 |
+| `glm-5.3-flash` | ×0.68 | 42 |
+| `deepseek-v4.1-flash`（默认） | ×1 | 45 |
+| `step-5-preview` | ×1.91 | 44 |
+| `kimi-k2.7-code` | ×3.52 | 26 |
+| `glm-5v-turbo` | ×4.36 | 23 |
+| `kimi-k3.1-pro` | ×6.43 | 55 |
+
+同样一轮对话，选错模型能差 **14 倍**积分。
+
+## 对话协议（为什么长这样）
+
+`wss://ai.todeskai.com/api/openclaw?token=` 是唯一能对话的通道（HTTP 侧没有 chat 端点）。链路是 `connect`(protocol 3) → `sessions.create` → `chat.send`，流式帧 `chat{state:"delta",deltaText}` 到 `chat{state:"final"}`。
+
+- **会话复用**：网关会忽略你传的 key，自己发 `agent:<uid>:<uuid>`。插件缓存这个返回值 30 分钟，下一轮直接投递、跳过 `sessions.create`——实测首字 **2124ms → 900ms**
+- ⚠ 网关**不保留对话历史**，上下文得客户端自己带上（`maxHistory` 控制轮数，太长会重复扣积分）
+- 首字可能 6–7 秒（模型先思考），所以 SSE 每 10 秒发 `: keep-alive`，避免中间层判死
 
 ## 原生签到开关
 

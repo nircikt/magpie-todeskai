@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.10.0 — 2026-12-10
+
+按 `dsh-plugin-dev` 契约整轮自检后的修复（每条都有实测数据）。
+
+### 修 bug
+
+- **P0 用量恒报 `used: 0`，余额 0 的账号被当新账号全量路由**：`windowsOf()` 以前写死 `used: 0`。实测：账号余额掉到 `remaining: 0` 后，`chat.send` 回「余额不足」，但用量卡仍显示「0% 已用」，magpie 继续把请求路由过去。现在按明细 `(total-remaining)/total` 算——同一账号实测 `used: 97.53%`（剩 84 / 共 3400）
+- **P0 静态模型表全是上游已不认的死 id**：兜底表还是官网 `/guide` 抓的 `glm-5v-turbo-32` / `qwen-3.5-plus` / `kimi-k2.5` / `doubao-2.0-pro` / `minimax-m2.7` / `doubao-2.0-lite` / `step-3.5-flash`，而 `/aiApi/models/available` 实际只有 `deepseek-v4.1-flash` / `glm-5.3-flash` / `qwen3.8-flash` / `step-5-preview` / `glm-5v-turbo` / `kimi-k2.7-code` / `kimi-k3.1-pro`。在线目录一失败，用户选的全是 404 模型
+- **`capabilities.output` 只给了 `text`**：契约要求 input/output 各五类布尔，缺项会被当成「厂商未表态」回退 models.dev 投票。现在两个方向五类齐全
+- **所有模型都标成同一套全能能力**：现在按模型真身声明，`glm-5v-turbo` 才是多模态，纯文本模型不再冒充能收图
+- **`apiId` 是 0.1.5560 的死字段**：已移除，只留 `api.id`
+- **`free` 缺失**：补 `free: false`（积分扣费，不是免费额度；标错的账号会被当成零成本排在路由最前）
+- **`200009`（Client token is invalid or expired）没归成 401**：以前落到 502「上游故障」，账号不刷新令牌、只反复重试
+- **「余额不足」当 502 处理**：现在归 402 + `insufficient_quota`，不再被上层当上游故障重试
+- **用量卡拼出「ToDesk AI · ToDesk AI」**、**0/0 的空额度窗口**：已去掉
+- **`plan` 无可信来源时不再编套餐名**
+
+### 提速
+
+- **会话复用以前是空转**：`sessions.create` 传进去的 key 会被网关忽略，网关回 `agent:<uid>:<uuid>`，插件从不存它 → 每轮都是新会话、多一次 RPC、网关侧堆孤儿会话。实测跳过 `sessions.create` 直投返回的 key：首字 **2124ms → 900ms**，整轮 2405ms → 914ms。现在按 `sessionId` 缓存 30 分钟（`SESSION_TTL_MS`）
+- ⚠ 同时纠正一个错误假设：网关**不保留对话历史**（复用会话时模型仍回「This is a fresh session」），history 依然要客户端自己发
+
+### 健壮性
+
+- **HTTP 改用宿主注入的 `options.fetch`**（`configureHttp`），不再用裸 `globalThis.fetch`：Bun 宿主启动时固化代理与 CA 环境，插件绕开它会在需要代理 / 自签 CA 的机器上全体 502
+- **SSE 每 10 秒发 `: keep-alive`**：实测首字可能 6.7 秒（模型先思考），长静默会被中间层判死
+- **`auth.refreshLead = 6h`**：到期前主动交给宿主续期，而不是等 401 再救
+
+### 卫生
+
+- 删除 `server/points.mjs`（11 KB，已下线的积分面板后端）与 `docs/panel.png`、`tests/server.test.mjs`
+- `package.json`：`files` 去掉 `server/`，`optionsExample` 去掉已删除的 `pointsPort`，补 `maxHistory` 说明
+- 新增 `scripts/check.mjs`（`npm run check`）：真 import 插件断言契约形状、扫本机路径与真令牌
+- 测试 88/88、冒烟 11/11
+
 ## 0.9.2 — 2026-12-07
 
 最后一块「已退出登录」的根因：**`signIn: "kept"` 是单向棘轮**（magpie issue #6078）。

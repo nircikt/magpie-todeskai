@@ -16,6 +16,7 @@ import { clientLoginAvailable, findClientExecutable, importFromClient, waitForCl
 import { accountLabel, isExpired, maskToken, normalizeCredential } from "./src/credential.mjs"
 import { runOpenClawChat, sessionKeyFor } from "./src/chat.mjs"
 import { CODES, errorResponse, jsonError, notImplemented, signInRequired } from "./src/errors.mjs"
+import { configureHttp } from "./src/http.mjs"
 import { fallbackModels, fromAvailableModels, modelListOf } from "./src/models.mjs"
 import { accountLoginToAiApi, parsePastedLogin, resolveLoginState } from "./src/session.mjs"
 import { readUsage } from "./src/usage.mjs"
@@ -139,6 +140,8 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
   const settings = optionsOf(pluginOptions)
   const rawOptions = pluginOptions && typeof pluginOptions === "object" ? pluginOptions : {}
   const magpieBridge = context?.magpie
+  // 宿主注入的 fetch 优先（Bun 宿主启动时固化了代理/CA 环境，插件自己用全局 fetch 会绕开）
+  configureHttp({ fetch: context?.fetch ?? pluginOptions?.fetch })
 
   return {
     async config(providerConfig) {
@@ -155,6 +158,8 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
       provider: PROVIDER,
       icon: "https://www.todeskai.com/favicon.svg",
       maxConcurrency: 2,
+      // 到期前 6 小时就交给宿主续期（auth.refresh 会先跟客户端磁盘、再走 refresh_token）
+      refreshLead: 6 * 60 * 60 * 1000,
 
       // magpie 自动把这些渲染成「插件选项」里的开关（同 magpie-msmoli 的「自动喜欢」）。
       // 选项值由 magpie 传进插件函数第二个参数（pluginOptions[key]）。
@@ -446,6 +451,7 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
             const created = Math.floor(Date.now() / 1000)
             const encoder = new TextEncoder()
             let closed = false
+            let stopHeartbeat = () => {}
 
             const stream = new ReadableStream({
               async start(controller) {
@@ -457,6 +463,10 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
                     closed = true
                   }
                 }
+                // 上游首字可能 6-7 秒（模型先思考），中途也可能长时间静默。
+                // 不发心跳的话，agent / 中间代理会以为连接死了自己断开。
+                const heartbeat = setInterval(() => write(": keep-alive\n\n"), 10000)
+                stopHeartbeat = () => clearInterval(heartbeat)
                 const frame = (delta, finishReason = null) =>
                   write(
                     `data: ${JSON.stringify({
@@ -493,6 +503,7 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
                   write(`data: ${JSON.stringify(payload)}\n\n`)
                   write("data: [DONE]\n\n")
                 } finally {
+                  stopHeartbeat()
                   closed = true
                   try {
                     controller.close()
@@ -502,6 +513,7 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
                 }
               },
               cancel() {
+                stopHeartbeat()
                 closed = true
                 abortController.abort()
               },
