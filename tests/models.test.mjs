@@ -38,11 +38,22 @@ test("每个模型：api.id 有值、无 apiId、free=false、capabilities 五�
   }
 })
 
-test("视觉模型才声明 image/pdf，纯文本模型不能冒充多模态", () => {
-  const catalog = fallbackModels()
-  assert.equal(catalog["glm-5v-turbo"].capabilities.input.image, true)
-  assert.equal(catalog["qwen3.8-flash"].capabilities.input.image, false)
-  assert.equal(catalog["qwen3.8-flash"].capabilities.attachment, false)
+test("⚠ 任何模型都不声明 image/pdf 输入：chat.send 只收一个字符串，图片块会被丢掉", () => {
+  for (const [id, model] of Object.entries(fallbackModels())) {
+    assert.equal(model.capabilities.input.image, false, `${id} 不能声明收图`)
+    assert.equal(model.capabilities.input.pdf, false, `${id} 不能声明收 PDF`)
+    assert.equal(model.capabilities.attachment, false, `${id} attachment 必须是 false`)
+    assert.deepEqual(model.modalities.input, ["text"], `${id} 输入模态只有 text`)
+    // 五类布尔一个不能少
+    for (const key of ["text", "image", "audio", "video", "pdf"]) {
+      assert.equal(typeof model.capabilities.input[key], "boolean", `${id}.input.${key} 必须是布尔`)
+      assert.equal(typeof model.capabilities.output[key], "boolean", `${id}.output.${key} 必须是布尔`)
+    }
+  }
+  // 在线目录（含名字里带 v / vision 的）走同一套 modelEntry，不能只在兜底表里对
+  const online = fromAvailableModels([{ modelId: "glm-5v-turbo", display: { consumptionMultiplier: 1 } }])
+  assert.equal(online["glm-5v-turbo"].capabilities.input.image, false)
+  assert.equal(online["glm-5v-turbo"].capabilities.attachment, false)
 })
 
 test("⚠ 工具调用必须声明 false：上游 chat.send 拒收 tools", () => {

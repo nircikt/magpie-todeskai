@@ -11,11 +11,10 @@
 //     share_link_extract   —— 需真的从分享链接打开网页（track 接口不触发）
 //     multi_device_login / bind_chat_tool / clawbot_command / cross_device_file —— 需第二台设备或真人扫码
 
-import { readFileSync } from "node:fs"
 
 import { readFromClientDisk } from "./client.mjs"
 import { TodeskError } from "./errors.mjs"
-import { request } from "./http.mjs"
+import { httpFetch, isCreditShortage } from "./http.mjs"
 import { AI_API } from "./context.mjs"
 import { runOpenClawChat } from "./chat.mjs"
 import { claimAllTasks, claimDaily, claimSignIn, listTasks } from "./tasks.mjs"
@@ -32,7 +31,9 @@ const PDF_MIN = Buffer.from(
 export async function uploadFile({ token, name, buffer, mime, signal }) {
   const form = new FormData()
   form.append("file", new Blob([buffer], { type: mime }), name)
-  const response = await fetch(`${AI_API}/upload`, {
+  // ⚠ 必须走宿主注入的 fetch（同 http.mjs）：绕开它的话，需要代理/自签 CA 的机器上
+  //   其它请求都通、只有上传挂在 502，任务积分就永远领不到。
+  const response = await httpFetch()(`${AI_API}/upload`, {
     method: "POST",
     headers: { authorization: token },
     body: form,
@@ -52,6 +53,7 @@ export async function ensureConversations({ token, target = 30, maxNew = 40, sig
   // 用网关 sessions.list 看真实会话数（实测：30 个会话触发 conversation_30）
   // 这里简单做法：每个任务会话建一次，最多 maxNew 次
   let done = 0
+  let stopReason = ""
   for (let index = 0; index < maxNew; index++) {
     if (signal?.aborted) break
     try {
@@ -68,11 +70,17 @@ export async function ensureConversations({ token, target = 30, maxNew = 40, sig
       if (current.tasks.find((task) => task.id === "conversation_30")?.completed) {
         return { needed: true, done, completed: true }
       }
-    } catch {
-      // 单轮失败继续
+    } catch (error) {
+      // 余额不够就别再空转 39 次：既领不到积分，还会把限流打满
+      const message = String(error?.message || error)
+      if (error?.status === 402 || isCreditShortage(message)) {
+        stopReason = "余额不足，已停止刷对话"
+        break
+      }
+      // 单轮失败（网络抖动 / 上游限流）继续
     }
   }
-  return { needed: true, done, completed: false }
+  return { needed: true, done, completed: false, ...(stopReason ? { stopReason } : {}) }
 }
 
 /** 一键：签到 + 每日积分 + 所有可自动化的任务 */

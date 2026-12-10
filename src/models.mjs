@@ -13,7 +13,7 @@ const SDK_PACKAGE = "@ai-sdk/openai-compatible"
 
 const ALL_FALSE = Object.freeze({ text: false, image: false, audio: false, video: false, pdf: false })
 
-export function modelEntry({ id, name, note, apiId, mult, score, vision = false }) {
+export function modelEntry({ id, name, note, apiId, mult, score }) {
   const multiplier = typeof mult === "number" && mult > 0 ? mult : null
   const description = [note, multiplier ? `消耗 ×${multiplier}` : "", score ? `智能 ${score}` : ""]
     .filter(Boolean)
@@ -35,15 +35,18 @@ export function modelEntry({ id, name, note, apiId, mult, score, vision = false 
     // ⚠ 上游**没有工具调用**：chat.send 拒收 tools（实测 INVALID_REQUEST: unexpected property 'tools'），
     //   声明 true 只会让宿主把 tools 发过来、插件再默默丢掉 → agent 以为自己有工具，白烧 token。
     tool_call: false,
-    modalities: { input: vision ? ["text", "image"] : ["text"], output: ["text"] },
+    // ⚠ 同样不能声明图片/PDF 输入：chat.send 的 message 只收**一个字符串**，
+    //   插件把消息压成文本（textOf 只取 text 块），图片块会被丢掉。
+    //   声明 true 的话，用户贴图会「发出去但模型看不见」，比直接说收不了更坑。
+    modalities: { input: ["text"], output: ["text"] },
     capabilities: {
       temperature: true,
       // 上游会把 thinking 块推下来，插件转成 reasoning_content
       reasoning: true,
       toolcall: false,
-      attachment: vision,
-      input: { ...ALL_FALSE, text: true, ...(vision ? { image: true, pdf: true } : {}) },
+      attachment: false,
       // 五类布尔一个不少：缺项会被当成「未表态」
+      input: { ...ALL_FALSE, text: true },
       output: { ...ALL_FALSE, text: true },
     },
     ...(description ? { description } : {}),
@@ -60,8 +63,7 @@ export function fallbackModels() {
       note: builtin.note,
       mult: builtin.mult,
       score: builtin.score,
-      // glm-5v-turbo 是视觉模型；其余按纯文本声明，避免把收不了图的模型当多模态
-      vision: builtin.id === "glm-5v-turbo",
+
     })
   }
   return catalog
@@ -111,8 +113,7 @@ export function fromAvailableModels(payload) {
       (typeof item?.description === "string" && item.description.trim()) ||
       (typeof item?.provider === "string" && item.provider.trim()) ||
       undefined
-    // 视觉模型：id / name 里带 v / vl / vision 的按多模态声明（上游没有能力字段）
-    const vision = /(?:^|[-_/])(v|vl|vision)(?:$|[-_/])|vision|glm-5v/i.test(`${id} ${pickName(item, id)}`)
+
     catalog[id] = modelEntry({
       id,
       name: pickName(item, id),
@@ -120,7 +121,6 @@ export function fromAvailableModels(payload) {
       apiId: id,
       mult,
       score,
-      vision,
     })
   }
   return catalog

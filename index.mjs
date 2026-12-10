@@ -15,11 +15,13 @@ import { exchangeAiApiToken, fetchAvailableModels, fetchUser, refreshAccessToken
 import { findBrowser, openLoginAndReadToken } from "./src/browser.mjs"
 import { clientLoginAvailable, findClientExecutable, importFromClient, waitForClientToken } from "./src/client.mjs"
 import { accountLabel, isExpired, maskToken, normalizeCredential } from "./src/credential.mjs"
-import { runOpenClawChat, sessionKeyFor } from "./src/chat.mjs"
+import { runOpenClawChat, sessionKeyFor, textOfChatEvent } from "./src/chat.mjs"
 import { CODES, errorResponse, jsonError, notImplemented, signInRequired } from "./src/errors.mjs"
 import { configureHttp } from "./src/http.mjs"
 import { fallbackModels, fromAvailableModels, modelListOf } from "./src/models.mjs"
 import { accountLoginToAiApi, parsePastedLogin, resolveLoginState } from "./src/session.mjs"
+import { findNonTextPart } from "./src/messages.mjs"
+import { flagOf, optionsOf } from "./src/options.mjs"
 import { readUsage } from "./src/usage.mjs"
 import { autoRunAll } from "./src/automation.mjs"
 import { claimDaily, claimSignIn } from "./src/tasks.mjs"
@@ -37,20 +39,6 @@ const PROVIDER_ICON = (() => {
   }
   return "https://www.todeskai.com/favicon.svg"
 })()
-
-function optionsOf(options) {
-  const raw = options && typeof options === "object" ? options : {}
-  const numeric = (value, fallback) => {
-    const parsed = Number(value)
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
-  }
-  return {
-    chatMode: raw.chatMode === "off" ? "off" : "openclaw",
-    requestTimeoutMs: numeric(raw.requestTimeoutMs, 180000),
-    idleTimeoutMs: numeric(raw.idleTimeoutMs, 90000),
-    maxHistory: numeric(raw.maxHistory, 6),
-  }
-}
 
 /** JWT 的 exp（秒）→ 毫秒时间戳；读不到就 0（magpie 视为不限期） */
 function tokenExpiryMs(token) {
@@ -74,10 +62,12 @@ function isAuthFailure(error) {
 }
 
 function credentialOf(auth) {
+  // ⚠ 不要认 auth.refresh：refresh_token 不是 access token，拿去打上游必然 401，
+  //   然后账号会被标成「已退出登录」（magpie 会把 401 当成登录失效）。
   const raw =
     typeof auth === "string"
       ? auth
-      : auth?.key || auth?.access || auth?.token || auth?.refresh || ""
+      : auth?.key || auth?.access || auth?.token || ""
   if (!raw) {
     return {
       ok: false,
@@ -150,7 +140,6 @@ async function completeLogin(found, note = "") {
 }
 
 export const TodeskPlugin = async (context = {}, pluginOptions) => {
-  const settings = optionsOf(pluginOptions)
   const rawOptions = pluginOptions && typeof pluginOptions === "object" ? pluginOptions : {}
   const magpieBridge = context?.magpie
   // 宿主注入的 fetch 优先（Bun 宿主启动时固化了代理/CA 环境，插件自己用全局 fetch 会绕开）
@@ -252,25 +241,46 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
         },
         {
           type: "oauth",
-          label: "浏览器登录（控制台复制登录态）",
+          label: "浏览器登录（微信扫码 / 手机号）",
           async authorize() {
+            let browserPath = ""
+            try {
+              browserPath = findBrowser()
+            } catch {
+              browserPath = ""
+            }
+            if (!browserPath) {
+              return {
+                url: "",
+                opened: true,
+                method: "auto",
+                instructions: "本机没找到 Chrome / Edge。改用「手机号 + 密码登录」，或「粘贴访问令牌」。",
+                async callback() {
+                  return { type: "failed", error: "本机没有 Chromium 内核浏览器，找不到可用的浏览器来登录" }
+                },
+              }
+            }
             return {
-              url: "https://ai.todeskai.com/client-ai/chatbox",
-              method: "code",
+              url: "",
+              opened: true,
+              method: "auto",
+              // 不给用户抄代码：点「完成」后插件自己弹一个**独立**浏览器窗口（一次性 profile，
+              // 不碰日常浏览器、不留登录痕迹），在里面微信扫码或手机号登录，登录态自动读走。
               instructions:
-                "1) 在 ToDesk AI 客户端窗口按 F12（或 Ctrl+Shift+I）打开开发者工具\n" +
-                "2) 切到 Console，粘贴这一行后回车：\n" +
-                "   JSON.stringify({token:localStorage.getItem('ToDesk-Token-AI'),refresh_token:localStorage.getItem('Refresh-Token-AI')})\n" +
-                "3) 复制输出的 JSON 整段（或一条 authorization: Bearer … 请求头也行），粘回下面的输入框",
-              async callback(_url, input) {
+                "点下面的「完成」后，插件会弹出一个独立的浏览器窗口（不影响你平时用的浏览器，关掉就删）。\n" +
+                "在弹出来的窗口里用微信扫码或用手机号登录 uc.todeskai.com，登录成功后插件自动读取登录态，不用复制任何东西。",
+              async callback() {
                 try {
-                  const found = parsePastedLogin(input)
-                  if (!found) {
-                    throw new Error(
-                      "认不出这段内容：需要 Console 输出的 {token, refresh_token} JSON、一条 authorization: Bearer … 请求头，或一段 query string。",
-                    )
+                  const found = await openLoginAndReadToken({ browserPath })
+                  if (!found.token) {
+                    return { type: "failed", error: "没读到登录态：请在弹出的窗口里确认已经登录成功" }
                   }
-                  return await completeLogin(found, "浏览器控制台")
+                  const resolved = await accountLoginToAiApi({
+                    accountToken: found.token,
+                    refreshToken: found.refreshToken,
+                  })
+                  if (!resolved.ok) return { type: "failed", error: resolved.error }
+                  return successFromResolved(resolved, "浏览器扫码登录")
                 } catch (error) {
                   return { type: "failed", error: String(error?.message || error) }
                 }
@@ -405,7 +415,11 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
               return jsonError(400, "请求体不是合法 JSON", CODES.invalidRequest, "invalid_request_error")
             }
 
-            if (settings.chatMode === "off") {
+            // 选项每次请求现读一遍：用户在「插件选项」里改完不用重载插件就生效（settings 是创建时的快照）
+
+            const liveSettings = optionsOf(rawOptions)
+
+            if (liveSettings.chatMode === "off") {
               return jsonError(
                 503,
                 "chatMode=off：插件只提供模型列表与用量，对话转发被选项关掉了。把 chatMode 改回 openclaw 再试。",
@@ -415,6 +429,19 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
 
             const wantsStream = body.stream !== false
             const modelId = String(body.model ?? "")
+
+            // ⚠ 图片/文件输入直接说清楚：上游 chat.send 的 message 只收一个字符串，
+            //   硬转发只会「贴图成功、模型看不见」——比报错更难查。
+            const nonText = findNonTextPart(body.messages)
+            if (nonText) {
+              return jsonError(
+                400,
+                `这个通道只收文本：消息里有 ${nonText} 块。ToDesk AI 的网关接口只接受纯文本，` +
+                  `请把图片里的内容用文字描述，或去掉附件再发。`,
+                CODES.invalidRequest,
+                "invalid_request_error",
+              )
+            }
 
             const abortController = new AbortController()
             const outerSignal = init?.signal ?? (reqInput instanceof Request ? reqInput.signal : undefined)
@@ -434,10 +461,10 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
                 messages: body.messages || [],
                 model: modelId,
                 signal: abortController.signal,
-                timeoutMs: settings.requestTimeoutMs,
-                idleTimeoutMs: settings.idleTimeoutMs,
+                timeoutMs: liveSettings.requestTimeoutMs,
+                idleTimeoutMs: liveSettings.idleTimeoutMs,
                 sessionId: sessionHint,
-                maxHistory: settings.maxHistory,
+                maxHistory: liveSettings.maxHistory,
                 ...hooks,
               })
 
@@ -652,53 +679,88 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
           const raw = optionInput?.[key]
           return raw === undefined || raw === null ? fallback : raw
         }
-        const wantsSignin = optionOf("auto_daily_signin", true) !== false && Number(optionOf("auto_daily_signin", 1)) !== 0
-        const wantsTasks = optionOf("auto_tasks", false) === true || Number(optionOf("auto_tasks", 0)) > 0
+        const wantsSignin = flagOf(optionOf("auto_daily_signin", true), true)
+        const wantsTasks = flagOf(optionOf("auto_tasks", false), false)
 
         const notes = []
         let claimedCredit = 0
+        // ⚠ 全军覆没时必须报 failed：以前失败也报 done，magpie 把这一天记成「已完成」，
+        //   网络抖动那一下就把当天的签到永久跳过了。attempts/failures 用来判这个。
+        let attempts = 0
+        let failures = 0
         try {
           if (wantsSignin) {
             // 先签到（7 日签到）；今天已签会返回 400「今日已领取」
+            attempts += 1
             try {
               const signin = await claimSignIn({ token })
               const data = signin?.result || signin?.data || signin || {}
-              if (signin?.ok !== false && data?.success !== false && !/今日已领|already/i.test(String(data?.error || ""))) {
-                const points = Number(data?.points || 100)
-                claimedCredit += points
-                notes.push(`签到 +${points}`)
-              } else {
+              const alreadyThere = /今日已领|already/i.test(String(signin?.error || data?.error || ""))
+              if (signin?.ok === false) {
+                // 失败原因要如实说出来：以前一律写「今日已签到」，令牌过期也显示已签到
+                if (alreadyThere) {
+                  notes.push("今日已签到")
+                } else {
+                  failures += 1
+                  notes.push(`签到失败：${String(signin.error || "未知原因").slice(0, 60)}`)
+                }
+              } else if (data?.success === false || alreadyThere) {
                 notes.push("今日已签到")
+              } else {
+                // ⚠ 只有真的报了数字才加；以前默认 +100，签到给 20/50 的时候也会报成 100
+                const points = Number(data?.points ?? data?.credit ?? data?.reward ?? NaN)
+                if (Number.isFinite(points) && points > 0) {
+                  claimedCredit += points
+                  notes.push(`签到 +${points}`)
+                } else {
+                  notes.push("签到完成")
+                }
               }
-            } catch {
-              notes.push("今日已签到")
+            } catch (error) {
+              failures += 1
+              notes.push(`签到失败：${String(error?.message || error).slice(0, 60)}`)
             }
             // 再领每日积分（当日有效）
+            attempts += 1
             try {
               const daily = await claimDaily({ token })
-              if (daily?.ok !== false) notes.push("每日积分已领")
-              else notes.push("每日积分已领过")
-            } catch {
-              notes.push("每日积分已领过")
+              if (daily?.ok === false) {
+                const alreadyDaily = /今日已领|already|重复/i.test(String(daily.error || ""))
+                if (alreadyDaily) {
+                  notes.push("每日积分已领过")
+                } else {
+                  failures += 1
+                  notes.push(`每日积分领取失败：${String(daily.error || "").slice(0, 50)}`)
+                }
+              } else {
+                const gained = Number(daily?.result?.points ?? daily?.result?.credit ?? NaN)
+                if (Number.isFinite(gained) && gained > 0) claimedCredit += gained
+                notes.push("每日积分已领")
+              }
+            } catch (error) {
+              failures += 1
+              notes.push(`每日积分领取失败：${String(error?.message || error).slice(0, 50)}`)
             }
           }
 
           if (wantsTasks) {
             // 自动任务：复用已验证的自动化（上传图片/PDF、对话累积、可领任务），
             // 签到已由上面处理，这里跳过避免重复。
+            attempts += 1
             try {
               const report = await autoRunAll({ token, skipSignIn: true })
               const gained = Math.max(0, Number(report.after || 0) - Number(report.before || 0))
               claimedCredit += gained
               notes.push(`自动任务 +${gained}（${report.before}→${report.after}）`)
             } catch (error) {
+              failures += 1
               notes.push(`自动任务失败：${String(error?.message || error).slice(0, 80)}`)
             }
           }
 
           if (!notes.length) return { outcome: "inactive", message: "两个自动选项都关闭" }
           return {
-            outcome: claimedCredit > 0 ? "claimed" : "done",
+            outcome: claimedCredit > 0 ? "claimed" : failures > 0 && failures >= attempts ? "failed" : "done",
             credit: claimedCredit > 0 ? claimedCredit : undefined,
             message: notes.join("；"),
           }
@@ -725,11 +787,13 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
           const remainingText = report.remainingTasks?.length
             ? `；还剩 ${report.remainingTasks.length} 项需真人/设备`
             : ""
+          // 上限别写死：任务总分会变（曾经写死 2600，后来账号变成 3400）
+          const totalText = Number(report.total) > 0 ? `/${report.total}` : ""
           return {
             message:
               gained > 0
-                ? `本次 +${gained} 积分（${report.before}→${report.after}）${remainingText}`
-                : `没有新增积分（当前 ${report.after}/2600）${remainingText}`,
+                ? `本次 +${gained} 积分（${report.before}→${report.after}${totalText}）${remainingText}`
+                : `没有新增积分（当前 ${report.after}${totalText}）${remainingText}`,
           }
         } catch (error) {
           return { message: `自动任务失败：${String(error?.message || error)}` }
@@ -744,7 +808,12 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
         const credentialState = credentialOf(auth)
         if (!credentialState.ok) return fallbackModels()
         if (isExpired(credentialState.credential)) return fallbackModels()
-        return catalogFor(credentialState.credential.token)
+        // 在线目录挂了不能把整个 provider 拖死：回落静态表
+        try {
+          return await catalogFor(credentialState.credential.token)
+        } catch {
+          return fallbackModels()
+        }
       },
     },
   }
@@ -761,8 +830,10 @@ export const _internal = {
   modelListOf,
   readUsage,
   runOpenClawChat,
+  textOfChatEvent,
   sessionKeyFor,
   optionsOf,
+  flagOf,
   catalogFor,
   completeLogin,
   successFromResolved,

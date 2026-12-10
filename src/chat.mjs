@@ -12,7 +12,10 @@
 //
 // 这里把 OpenAI 兼容请求转成上述链路，把 chat 增量吐给调用方。
 
+import { readFileSync } from "node:fs"
+
 import { TodeskError } from "./errors.mjs"
+import { isCreditShortage } from "./http.mjs"
 
 let frameSeq = 0
 function nextId(prefix = "m") {
@@ -76,7 +79,7 @@ export function composePrompt({ system, turns, maxHistory = 6 }) {
 }
 
 export function sessionKeyFor(model = "", sessionId = "") {
-  // sessionId 稳定时复用同一 gateway 会话（保留上下文、少塞历史），
+  // sessionId 稳定时复用同一 gateway 会话（⚠ 只为省一次 sessions.create，网关并不保留上下文），
   // 没有 sessionId 才每次新建。
   if (sessionId) {
     const clean = String(sessionId).replace(/[^\w.-]+/g, "-").slice(0, 60)
@@ -119,15 +122,49 @@ export function resetSessionCache() {
   sessionKeys.clear()
 }
 
-/** 余额 / 积分不够：不是账号失效，也不是上游故障，别让上层当成 502 重试 */
-export function isCreditShortage(message) {
-  return /余额不足|积分不足|额度不足|insufficient|no\s*credit|out\s*of\s*credit|quota\s*exceeded/i.test(
-    String(message || ""),
-  )
-}
+/** 余额 / 积分不够：不是账号失效，也不是上游故障，别让上层当成 502 重试
+ *  （实现放在 http.mjs，这里再导出一次只是给测试和旧调用点用，别再写第二份正则） */
+export { isCreditShortage }
 
 const PROTOCOL = 3
 const CLIENT = Object.freeze({ id: "webchat-ui", version: "0.4.0", platform: "web", mode: "webchat" })
+const PLUGIN_VERSION = (() => {
+  try {
+    return JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version || "0.0.0"
+  } catch {
+    return "0.0.0"
+  }
+})()
+
+/**
+ * 从一条 chat 事件里抠出文本。
+ * ⚠ 网关的 `message.content` 是**块数组**（`[{type:"thinking",thinking:"…"},{type:"text",text:"…"}]`），
+ *   不是字符串；只判断 string 会让「没有 deltaText、只有最终块」的那种轮次返回空文本
+ *   （实测 2026-12-10：kimi 系列有这种轮次，插件拿到的 text 是 ""）。
+ * 返回 { text, thinking }，thinking 单独给 reasoning_content，不混进正文。
+ */
+export function textOfChatEvent(payload) {
+  if (!payload || typeof payload !== "object") return { text: "", thinking: "" }
+  const direct = typeof payload.deltaText === "string" ? payload.deltaText : ""
+  const content = payload.message?.content
+  if (typeof content === "string") return { text: direct || content, thinking: "" }
+  if (!Array.isArray(content)) {
+    const text = typeof payload.message?.text === "string" ? payload.message.text : ""
+    return { text: direct || text, thinking: "" }
+  }
+  let text = ""
+  let thinking = ""
+  for (const block of content) {
+    if (typeof block === "string") {
+      text += block
+      continue
+    }
+    const kind = String(block?.type || "")
+    if (kind === "thinking" || kind === "reasoning") thinking += String(block?.thinking ?? block?.text ?? "")
+    else if (typeof block?.text === "string") text += block.text
+  }
+  return { text: direct || text, thinking }
+}
 
 function abortError() {
   return new TodeskError("请求被取消", { status: 499, code: "aborted" })
@@ -164,6 +201,8 @@ export async function runOpenClawChat({
     let sessionKey = ""
     let chatText = ""
     let agentText = ""
+    // 已经交给 reasoning_content 的思考文本：final 帧里再出现同一段就不再推一遍
+    let reasoningSeen = ""
     let useChatStream = false
     let lastActivity = Date.now()
     let runStarted = false
@@ -245,15 +284,22 @@ export async function runOpenClawChat({
       lastActivity = Date.now()
 
       const state = String(payload.state || "")
-      let delta = ""
-      if (typeof payload.deltaText === "string") delta = payload.deltaText
-      else if (typeof payload.message?.content === "string") delta = payload.message.content
-      else if (typeof payload.message?.text === "string") delta = payload.message.text
+      const { text: eventText, thinking } = textOfChatEvent(payload)
+      const delta = eventText
+
+      // 思考块单独走 reasoning_content：不混进正文，也不丢
+      const pushReasoning = (text) => {
+        if (!text) return
+        if (reasoningSeen.includes(text)) return
+        reasoningSeen += text
+        if (typeof onReasoning === "function") onReasoning(text)
+      }
 
       if (state === "delta" || (!state && delta)) {
         useChatStream = true
         chatText += delta
         emit(delta)
+        pushReasoning(thinking)
         return
       }
       if (state === "final") {
@@ -262,6 +308,7 @@ export async function runOpenClawChat({
           chatText = delta
           emit(delta)
         }
+        pushReasoning(thinking)
         runStarted = false
         succeed()
         return
@@ -326,7 +373,7 @@ export async function runOpenClawChat({
           scopes: ["operator.read", "operator.write"],
           auth: { token },
           locale: "zh-CN",
-          userAgent: `magpie-todeskai/0.4.0 node/${process.versions.node}`,
+          userAgent: `magpie-todeskai/${PLUGIN_VERSION} node/${process.versions.node}`,
         })
         connected = true
         await startTurn()

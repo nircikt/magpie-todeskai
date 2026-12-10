@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.11.0 — 2026-12-10
+
+第二轮「全面自检」逐行排查 + 离线对抗测试后的修复（103 个测试、79 条契约断言、11 项冒烟全绿；受影响路径都有新增回归测试，全程 0 上游付费调用）。
+
+### 修 bug（按严重度）
+
+- **P0 读响应体没超时，网关卡在发 body 会把请求挂死**：`src/http.mjs` 以前 `clearTimeout` 在 `fetch()` 返回时就执行，`response.text()` 之后就没守卫了。现在超时覆盖到 body 读完，`finally` 里才收定时器
+- **P0 `final` 帧 `message.content` 是块数组时解析出空文本**：上游 0.4.x 起下发 `[{type:"thinking"},{type:"text"}]`，旧代码只认字符串 → 用户看到「回复是空的」。新增 `textOfChatEvent()` 统一处理字符串 / 块数组 / `message.text`，thinking 单独进 `reasoning_content`（并且只发一次）
+- **P0 余额不足时刷对话任务还在死循环**：`ensureConversations` 遇到 402 / 余额不足仍在建会话，白刷 30 次。现在立刻停并给出「余额不足，已停止刷对话」
+- **P1 只有刷新令牌的账号被当成已登录**：`credentialOf` 以前会把 `auth.refresh` 当 access token 用 → 上游 401 → 账号被标成掉登录。现在 refresh-only 直接返回「需要登录」，不发明请求
+- **P1 剩余额度未知时 `used: 0`**：`/aiApi/user/balance/summary` 只报了 total 没报 remaining 时，旧代码算出 0% 已用。现在 `remaining === null` → 不给 used，显示「共 N 积分」
+- **P1 视觉/附件能力是假的**：模型条目声明 `input.image/pdf = true`、`attachment = true`，但 `chat.send` 的 message 只收一个字符串，图片块会被压平丢掉 → 「贴图成功、模型看不见」。现在全模型 `attachment: false` + 输入输出只有 `text`，并且带图片/文件块时直接 400 说清楚（`src/messages.mjs` 的 `findNonTextPart`）
+- **P1 插件选项在工厂里存了快照**：改完插件选项要重载插件才生效。现在每请求现读 `optionsOf(rawOptions)`
+- **P1 字符串形式的开关被静默忽略**：`"false"` / `"0"` / `"off"` / `"关闭"` 以前一律当「没设」→ 关掉自动签到照样自动签到。新增 `flagOf()` 归一（布尔 / 数字 / 中英文开关词）
+- **P1 签到失败被谎报成「今日已签到」**：上游业务错误也走那句提示。现在真实报错原文透出（`签到失败：…`）
+- **P1 签到全失败时 outcome 仍是 `done`**：magpie 把这一天记成「已完成」，网络抖动一次当天签到永久跳过。现在全失败返回 `failed`，留待重试
+- **P1 签到积分凭空 `+100`**：上游没报积分数时旧代码自己加 100。现在只有上游给数字才显示
+- **P1 每日积分领取失败被谎报成「已领过」**：同上，现在如实报错
+- **P1 新手任务总数写死 `/2600`**：改成用上游返回的 `report.total`
+- **P1 `provider.models` 上游一挂整个 provider 报错**：现在 try/catch 回落实测的 7 个内置模型
+- **P2 浏览器登录丢 `refresh_token`**：只按 `ToDesk-Token` / `Refresh-Token` 精确匹配，而 AI 侧键名是 `-AI` 后缀；现在两套键名 + 宽松匹配都认
+- **P2 浏览器登录读不到令牌**：`return {...}` 写在 Promise 执行器里，返回值为丢弃 → 一直轮询到超时。改成 `resolve(...)`
+- **P2 登录入口让用户抄控制台代码**：「浏览器登录（控制台复制）」要求按 F12 粘 `localStorage` 那行。现在这条换成真的浏览器登录：弹独立窗口（一次性 profile）→ 微信扫码/手机号登录 → 自动读令牌 → 换 AI 令牌 → 校验，用户不用复制任何东西，插件 UI 里也不再出现代码
+- **P2 内存扫描 / tasklist 卡住宿主**：`execFileSync` 扫描最长 180 秒会把 magpie 事件循环整个冻住（GUI 一起假死）。现在全部改异步 `execFile`，并且支持 `signal` 取消
+- **P2 客户端路径写死某人的 `D:\todeskai`**：改成按盘符枚举 `\todeskai\ToDesk AI\` + `Program Files` + `Program Files (x86)` + `%LOCALAPPDATA%`（实测本机仍能命中 `D:\todeskai\ToDesk AI\ToDeskAI_Desktop.exe`）
+- **P2 `errorResponse` 丢掉 retryable / 429 没有 `retry-after`**：429 现在带 `retry-after: 60`，`error.type` 按状态码映射（401/402/429/400/501），调用方不用瞎猜要不要重试
+- **P2 `uploadFile` 绕过宿主 fetch**：改用 `httpFetch()`，走宿主注入的 fetch（代理/证书/超时策略一致）
+- **P2 `isCreditShortage` 有两份实现**：`src/http.mjs` 单点定义，`chat.mjs` 复用它，正则不会再各改各的
+- **P3 过期注释说「网关保留上下文」**：写在 `sessionKeyFor` 上，实际网关不保留。已改正
+- **P3 user-agent 里写死客户端版本**：改成读 `package.json` 的 `PLUGIN_VERSION`
+- **P3 12 个没人用的站点 API 包装**：`src/api.mjs` 精简到真正在用的导出，剩下的路径记在 `docs/protocol.md` 的接口表里
+
+### 新增测试（离线，0 上游调用）
+
+- 块数组 `final` 帧提取（thinking + text）整轮回归：`text === "好了"`、`deltas === ["好了"]`、`reasoning === ["先想想"]`
+- 只有 thinking 的一轮：文本为空、reasoning 仍然透出
+- ack 阶段就 `runStarted: false` + 余额不足 → 402 `insufficient_quota`
+- `flagOf` 各种字符串/数字/中英文写法
+- 选项改成 `"false"` / `"0"` 时 `auth.checkin` 零网络调用
+- 上游没报积分时绝不显示 `+100`；签到业务错误 → 消息含「签到失败」
+- 改完插件选项立刻生效（工厂之后再改 → loader 立刻 503）
+- 只有 total 没有 remaining → 不给 `used` / `amount`
+- refresh-only 账号 → 401 且零请求
+- 带 `image_url` / `file` 块 → 400 且消息里点名块类型
+- 签到 + 每日积分全失败 → `outcome: "failed"`
 ## 0.10.0 — 2026-12-10
 
 按 `dsh-plugin-dev` 契约整轮自检后的修复（每条都有实测数据）。

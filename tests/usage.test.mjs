@@ -31,6 +31,17 @@ test("⚠ 有真实用量时 used 按真实比例，不是恒 0", () => {
   assert.equal(windows[0].amount, 850)
 })
 
+test("⚠ 只有总量、没有剩余时不能给 used=0（等于宣称一点没用过）", () => {
+  const windows = windowsOf({
+    balance: { detail: [{ type: "activity", total: 3400 }] },
+    quota: null,
+  })
+  const credits = windows.find((w) => w.name === "积分")
+  assert.equal("used" in credits, false, "剩余未知时 used 必须省略，不能编 0")
+  assert.equal("amount" in credits, false)
+  assert.match(credits.display, /共 3400 积分/)
+})
+
 test("没有总量时省略 used（不编 0，也不编 100）", () => {
   const windows = windowsOf({ balance: { remaining: 500 }, quota: null })
   assert.equal("used" in windows[0], false)

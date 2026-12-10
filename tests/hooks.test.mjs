@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import { TodeskPlugin } from "../index.mjs"
+import { findNonTextPart } from "../src/messages.mjs"
 
 const TOKEN = "tok_" + "y".repeat(40)
 
@@ -22,6 +23,70 @@ test("magpie 官方 checkin / action hook 已注册", async () => {
   const plugin = await TodeskPlugin({}, {})
   assert.equal(typeof plugin.auth.checkin, "function")
   assert.equal(typeof plugin.auth.action, "function")
+})
+
+test("⚠ 账号只有 refresh 没有 access 时当未登录处理，不能拿 refresh_token 去打上游", async () => {
+  const plugin = await TodeskPlugin({}, {})
+  const loader = await plugin.auth.loader(async () => ({ refresh: TOKEN }))
+  let touched = false
+  globalThis.fetch = async () => {
+    touched = true
+    return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 })
+  }
+  try {
+    const response = await loader.fetch("https://ai.todeskai.com/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "kimi-k2.5", messages: [{ role: "user", content: "hi" }] }),
+    })
+    assert.equal(touched, false, "不该发出任何上游请求")
+    assert.equal(response.status, 401)
+  } finally {
+    delete globalThis.fetch
+  }
+})
+
+test("⚠ 带图片/文件块时直接 400 说清楚，不静默丢图", async () => {
+  const plugin = await TodeskPlugin({}, {})
+  const loader = await plugin.auth.loader(async () => ({ key: TOKEN }))
+  let touched = false
+  globalThis.fetch = async () => {
+    touched = true
+    return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 })
+  }
+  try {
+    const response = await loader.fetch("https://ai.todeskai.com/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "glm-5v-turbo",
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "这是什么" },
+              { type: "image_url", image_url: { url: "data:image/png;base64,AAA" } },
+            ],
+          },
+        ],
+      }),
+    })
+    assert.equal(touched, false, "不该发出任何上游请求")
+    assert.equal(response.status, 400)
+    const payload = await response.json()
+    assert.match(payload.error.message, /只收文本/)
+    assert.match(payload.error.message, /image_url/)
+    assert.equal(payload.error.code, "invalid_request_error")
+  } finally {
+    delete globalThis.fetch
+  }
+})
+
+test("纯文本的多段内容不会被误判成附件", async () => {
+  const plugin = await TodeskPlugin({}, {})
+  assert.equal(findNonTextPart([{ role: "user", content: [{ type: "text", text: "hi" }] }]), "")
+  assert.equal(findNonTextPart([{ role: "user", content: "hi" }]), "")
+  assert.equal(findNonTextPart(undefined), "")
+  assert.equal(findNonTextPart([{ role: "user", content: [{ type: "input_image" }] }]), "input_image")
+  assert.equal(findNonTextPart([{ role: "user", content: [{ type: "file" }] }]), "file")
 })
 
 test("usage 在 magpie 支持 cardActions 时返回按钮", async () => {

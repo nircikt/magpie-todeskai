@@ -85,24 +85,27 @@ node tools/claim-tasks.mjs --list
 | 能力 | 实现 |
 |---|---|
 | 对话 | 经 `wss://ai.todeskai.com/api/openclaw`（OpenClaw 网关）转发，SSE 流式输出，`reasoning` 也单独透出 |
-| 模型目录 | 在线 `/aiApi/models/available`，认不出就回落官网 7 个内置模型（见下） |
+| 模型目录 | 在线 `/aiApi/models/available`，认不出就回落实测的 7 个内置模型（见下）；目录接口挂了也回落，不让 provider 整个报错 |
 | 用量 | `/aiApi/user/balance/summary` + `/users/me/quota` → 积分 / 额度窗口 |
-| 面板 | 内置模型、功能清单、活动规则、会员与积分包价格、积分消耗，全部来自官网抓取 |
+| 站点口径 | 内置模型、功能清单、活动规则、会员与积分包价格、积分消耗，来自官网抓取（`siteSnapshot()`） |
 | 无 key 也能装 | 没登录时模型列表用静态表，对话返回明确的「先登录」错误，不会静默失败 |
 
-内置模型（官网 `/guide/models`）：
+内置模型（`/aiApi/models/available` 实测存在，倍率 = 积分消耗倍率）：
 
-| ID | 适合 |
-|---|---|
-| `glm-5v-turbo-32` | 深度思考与代码编排 |
-| `qwen-3.5-plus` | 复杂代码与终端执行 |
-| `kimi-k2.5` | 长文本与深度研报 |
-| `doubao-2.0-pro` | 视觉推理与多模态 |
-| `minimax-m2.7` | 记忆检索与日常办公 |
-| `doubao-2.0-lite` | 日常助理与高性价比 |
-| `step-3.5-flash` | 高速低成本底座 |
+| ID | 倍率 | 适合 |
+|---|---|---|
+| `qwen3.8-flash` | ×0.46 | 通义 · 最省积分 |
+| `glm-5.3-flash` | ×0.68 | 智谱 · 均衡 |
+| `deepseek-v4.1-flash` | ×1.0 | 默认 · 通用对话 |
+| `step-5-preview` | ×1.91 | 阶跃 · 预览 |
+| `kimi-k2.7-code` | ×3.52 | 代码专用 |
+| `glm-5v-turbo` | ×4.36 | 视觉模型（本通道只转文字） |
+| `kimi-k3.1-pro` | ×6.43 | 长文本 · 深度推理 |
 
-## 登录方式（五条路，任选其一）
+> 这 7 个是**唯一**上游还认的 id；官网 `/guide` 上那些 `glm-5v-turbo-32` / `doubao-2.0-pro` 已经调不通，只作为历史出现在文档里。
+> 所有模型都声明 `tool_call: false` / `attachment: false`：上游 `chat.send` 的参数是严格 schema，多一个字段整条请求被拒，图片块也没有地方放。
+
+## 登录方式（四条路，任选其一）
 
 **1. 从本机客户端导入（推荐，一键）**
 
@@ -115,23 +118,17 @@ node tools/claim-tasks.mjs --list
 
 直接用 ToDesk 账号密码登（uc.todeskai.com 的口令），登录成功拿到账号令牌后，自动走
 `POST /aiApi/user/login/token {token}` 换成 AI 侧令牌再校验。输错账号密码会明确提示
-（400010/400011）；如果站点要求图形验证码，这条会提示你改用第 4 条（浏览器里登录）。
+（400010/400011）；如果站点要求图形验证码，这条会提示你改用第 3 条（浏览器里登录）。
 
-**3. 微信扫码 / 二维码登录（浏览器）**
+**3. 浏览器登录（微信扫码 / 手机号）**
 
-自动打开一个**独立的** Chrome/Edge 窗口（uc.todeskai.com 登录页），微信扫码（或窗口里手机号登录）成功后点「继续」，插件轮询到 `ToDesk-Token` 就自动换令牌、关窗口。不碰日常浏览器。
+点这条之后插件会弹一个**独立的** Chrome/Edge 窗口（一次性 profile，不碰你日常浏览器的 cookie/登录态，关掉就删），
+里面是 `uc.todeskai.com/login`：微信扫码或手机号都能登。登录成功后插件自己把 `ToDesk-Token` / `Refresh-Token-AI`
+读出来、换成 AI 侧令牌、再校验，全程不需要复制任何东西，也不用开开发者工具。
 
-**4. 浏览器登录（控制台复制）**
+**4. 粘贴访问令牌**
 
-在客户端窗口按 `F12` → Console 粘贴这一行回车：
-```js
-JSON.stringify({token:localStorage.getItem('ToDesk-Token-AI'),refresh_token:localStorage.getItem('Refresh-Token-AI')})
-```
-复制输出的 JSON 粘回来（或粘一条 `authorization: Bearer …` 请求头也行）。
-
-**5. 粘贴访问令牌**
-
-裸 token、`Bearer …`、整行请求头、`{token, refresh_token}` JSON、query string 全认。
+裸 token、`Bearer …`、整行请求头、`{token, refresh_token}` JSON、query string 全认 —— 适合已经用别的办法拿到令牌的情况。
 
 > 每条路登录成功前都会先读一次登录态（`/aiApi/user/get`），把昵称 / uid / 来源写进账号卡片；失败就明确报「没有通过校验」，不会假装登录成功。
 > 令牌等同账号，别贴到公开地方。插件只把它用在你自己的请求头里，不落盘、不外发。
@@ -141,10 +138,20 @@ JSON.stringify({token:localStorage.getItem('ToDesk-Token-AI'),refresh_token:loca
 `magpie plugin options todeskai` 可改：
 
 ```json
-{ "chatMode": "openclaw", "requestTimeoutMs": 180000, "idleTimeoutMs": 90000 }
+{
+  "chatMode": "openclaw",
+  "requestTimeoutMs": 180000,
+  "idleTimeoutMs": 90000,
+  "maxHistory": 6,
+  "auto_daily_signin": true,
+  "auto_tasks": false
+}
 ```
 
 - `chatMode: "off"` —— 只保留模型列表和用量，对话一律 503（用来在只想看额度时关掉转发）。
+- `maxHistory` —— 网关不保留上下文，历史由插件重发；`0` = 一点历史都不带（最省积分）。
+- `auto_daily_signin`（默认 `true`）—— magpie 打开时自动签到、领每日积分。
+- `auto_tasks`（默认 `false`）—— magpie 打开时自动刷新手任务（会真的建会话、消耗少量积分，所以默认关）。
 - `requestTimeoutMs` —— 单轮总超时；ToDesk AI 是 agent，跑 Computer Use 的任务本来就慢，别调太小。
 - `idleTimeoutMs` —— 上游静默多久算死。
 

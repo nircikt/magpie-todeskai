@@ -10,10 +10,10 @@ export const CODES = Object.freeze({
 })
 
 export function jsonError(status, message, code = CODES.upstream, type = "upstream_error") {
-  return Response.json(
-    { error: { message: String(message ?? "未知错误"), type, code } },
-    { status, headers: { "cache-control": "no-store" } },
-  )
+  // 429 必须带 retry-after：不带的话调用方（opencode / 各 agent）只能瞎猜重试间隔，
+  // 会把限流打成雪崩。60 秒是 ToDesk 侧限流窗口的保守值。
+  const headers = { "cache-control": "no-store", ...(status === 429 ? { "retry-after": "60" } : {}) }
+  return Response.json({ error: { message: String(message ?? "未知错误"), type, code } }, { status, headers })
 }
 
 export function signInRequired(message) {
@@ -40,11 +40,23 @@ export class TodeskError extends Error {
   }
 }
 
+/** 状态码 → OpenAI 风格的 error.type（调用方常按 type 决定要不要重试） */
+function typeOfStatus(status) {
+  if (status === 401 || status === 403) return "authentication_error"
+  if (status === 402) return "insufficient_quota"
+  if (status === 429) return "rate_limit_error"
+  if (status === 400 || status === 422) return "invalid_request_error"
+  if (status === 501) return "not_implemented"
+  return "upstream_error"
+}
+
 export function errorResponse(errorObject) {
   if (errorObject instanceof TodeskError) {
-    return jsonError(errorObject.status, errorObject.message, errorObject.code)
+    // retryable 以前在这里丢掉：上层只能靠状态码猜，遇到 5xx + retryable=false 会白重试
+    return jsonError(errorObject.status, errorObject.message, errorObject.code, typeOfStatus(errorObject.status))
   }
-  return jsonError(502, String(errorObject?.message || errorObject))
+  const status = Number(errorObject?.status) || 502
+  return jsonError(status, String(errorObject?.message || errorObject), errorObject?.code || CODES.upstream, typeOfStatus(status))
 }
 
 // ToDesk 侧响应经常把错误塞进 200 + {code, msg}。这里把「像错误」的 code 归一。

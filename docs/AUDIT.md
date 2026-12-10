@@ -173,7 +173,7 @@ WS wss://ai.todeskai.com/api/openclaw?token=
 ```powershell
 $node='D:\DSH NEXT\Harness\dsh-home\dsh-runtimes\dsh-next-primary-runtime\dependencies\node\bin\node.exe'
 cd 'D:\DSH NEXT\Harness\workspace\default-workspace\magpie-todeskai'
-& $node --test          # 89 通过 / 0 失败
+& $node --test          # 103 通过 / 0 失败
 & $node scripts\check.mjs   # 79 通过 / 0 失败
 & $node tools\smoke.mjs     # 11/11 通过
 magpie quota refresh todeskai
@@ -195,3 +195,61 @@ magpie providers | Select-String ToDesk
 
 结论：**这四项不是插件能修的**，是 magpie 给所有 openai-compatible 提供者的兜底。要正确只能等上游公开上下文长度 / 工具协议。
 实际影响：agent 会以为能收 1M 上下文、能用工具；后者因为插件把 `tools` 丢掉，表现为「模型不调工具」，不会报错。
+---
+
+## 九、第二轮自检（0.11.0）：逐行排查 + 离线对抗测试
+
+第一轮（§三）修的是「功能会不会用错」，这轮换了查法：把每个 `src/*.mjs` 从头读到尾，专门找
+**「静默错误」**——不报错、但结果不对的那一类。全部用例都是离线 mock，**0 次上游付费调用**。
+
+### 9.1 这轮抓到的 bug（全在 0.11.0 修掉）
+
+| # | 级别 | 现象 | 根因 | 修法 |
+|---|---|---|---|---|
+| 1 | P0 | 网关卡在发 body 时请求永久挂住 | `clearTimeout` 在 `fetch()` 返回时就执行，`response.text()` 之后无超时守卫 | 超时覆盖到 body 读完，`finally` 收定时器 |
+| 2 | P0 | 上游回「好了」，插件给空字符串 | `final` 帧 `message.content` 是 `[{type:"thinking"},{type:"text"}]` 块数组，旧代码只认字符串 | 新增 `textOfChatEvent()`，字符串 / 块数组 / `message.text` 三种都认 |
+| 3 | P0 | 余额不足时刷对话任务白刷 30 次 | `ensureConversations` 只看错误文本，402 也继续 | 402 / 余额不足立刻停，`stopReason: "余额不足，已停止刷对话"` |
+| 4 | P1 | 只有 refresh 的账号被反复标成掉登录 | `credentialOf` 把 `auth.refresh` 当 access token | refresh-only → 401 需要登录，零请求 |
+| 5 | P1 | 余额 0 的账号显示「0% 已用」 | `remaining === null` 时 `percentUsed` 返回 0 | 未知就不给 `used`，显示「共 N 积分」 |
+| 6 | P1 | 贴图「成功」但模型看不见 | 模型条目声明 image/pdf/attachment，压平过程丢图 | 全模型 `attachment:false`；带图直接 400 点名块类型 |
+| 7 | P1 | 改插件选项不生效 | 工厂执行一次，`settings` 是快照 | 每请求 `optionsOf(rawOptions)` |
+| 8 | P1 | 关掉自动签到照样签到 | `options.auto_daily_signin === false` 只认布尔，`"false"`/`"0"` 当没设 | `flagOf()` 归一 |
+| 9 | P1 | 签到失败显示「今日已签到」 | 业务错误被当成「已签到」 | 原文透出 `签到失败：…` |
+| 24 | P1 | 签到全失败也报 `done`，当天不再重试 | 只按有没有 notes 判结果 | 全失败返回 `failed` |
+| 10 | P1 | 签到积分凭空 `+100` | 上游没报分时本地硬编码 | 只有上游给数字才显示 |
+| 11 | P1 | 每日积分失败显示「已领过」 | 同上 | 如实报错 |
+| 12 | P1 | 任务进度总是 `/2600` | 写死 | 用 `report.total` |
+| 13 | P1 | 上游目录一挂，provider 整个报错 | `provider.models` 无兜底 | try/catch 回落 7 个内置模型 |
+| 14 | P2 | 浏览器登录丢 refresh_token | 只精确匹配 `Refresh-Token`，AI 侧是 `-AI` | 两套键名 + 宽松匹配 |
+| 15 | P2 | 浏览器登录读不到令牌、一直超时 | `return {...}` 在 Promise 执行器里被丢弃 | 改 `resolve(...)` |
+| 16 | P2 | 登录要用户开 F12 抄代码 | 「浏览器登录」实为控制台复制 | 换成真浏览器登录（独立 profile + 自动读令牌） |
+| 17 | P2 | 内存扫描最长冻住宿主 180 秒 | `execFileSync` 阻塞事件循环 | 全改异步 `execFile` + `signal` |
+| 18 | P2 | 客户端路径写死 `D:\todeskai` | 硬编码 | 按盘符枚举 + Program Files + LOCALAPPDATA |
+| 19 | P2 | 429 不带 `retry-after`、error.type 全是 upstream_error | `errorResponse` 丢字段 | 429 带 60 秒，type 按状态码映射 |
+| 20 | P2 | 上传文件绕过宿主 fetch | 用了全局 `fetch` | 改 `httpFetch()` |
+| 21 | P2 | 余额不足判定正则有两份 | 复制粘贴 | `src/http.mjs` 单点 |
+| 22 | P3 | 注释说「网关保留上下文」 | 过期 | 改成「网关不保留」 |
+| 23 | P3 | user-agent 写死客户端版本 | 硬编码 | 读 `package.json` |
+
+### 9.2 这轮**查过并确认没问题**的地方（不是没看，是看了结论对）
+
+- LevelDB 记录头的 varint / CRC32C 掩码 / `internal key` 长度（`keyLength` 已含 8 字节 trailer，不能再 +8）
+- `.log` 尾部半条记录（WriteBatch 撕裂）→ 按文件尾处理，不抛错
+- 二进制直扫 JWT 的 `maxGap=120`：实测客户端 v3.2.3 的键值间隔在 20 字节以内
+- SSE 分帧：`data:` 多行、`[DONE]`、心跳、`event:` 字段、CRLF/LF 混用
+- 并发两路对话（`sessionKey` 各建各的，实测 3897 ms 两路都成功）
+- 取消（`signal.abort`）时上游 socket 会被关掉，不会留连接
+- `usage.mjs` 的窗口计算（5 小时窗口 / 7 天窗口 / 无窗口）
+
+### 9.3 门禁（可复跑）
+
+```powershell
+& $node --test        # 103 通过 / 0 失败
+& $node scripts\check.mjs   # 79 通过 / 0 失败
+& $node tools\smoke.mjs     # 11/11 通过
+```
+
+### 9.4 仍然改不动的（宿主 / 上游限制，别当 bug 报）
+
+见 §八（`tool_call` 被宿主覆盖、`context_length` 补成 1M、`pricing` 兜底、`reasoning_levels` 假的）。
+新增一条：**没有任何图片/文件输入通道**——上游 `chat.send` 的 `message` 是单一字符串，这不是配置问题。

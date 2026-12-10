@@ -78,7 +78,9 @@ export function windowsOf({ balance, quota }) {
   const credits = creditsOf(balance)
   if (credits) {
     const { total, remaining } = credits
-    const used = percentUsed(total, remaining)
+    // ⚠ 只知总量不知剩余时不能给 used=0：那会被当成「一点没用过」，
+    //   余额已空的账号反而会被优先路由（P0-1 事故的另一种形状）。
+    const used = remaining === null ? null : percentUsed(total, remaining)
     const parts = []
     if (remaining !== null) parts.push(`剩余 ${formatCredits(remaining)}`)
     if (total !== null && total > 0) parts.push(`共 ${formatCredits(total)}`)

@@ -321,16 +321,21 @@ export async function waitForClientToken({ timeoutMs = 300000, pollMs = 2000, si
 
 /** 找到 ToDesk AI 客户端可执行文件（微信扫码登录会启动它） */
 export function findClientExecutable() {
-  const candidates = [
-    "D:\\todeskai\\ToDesk AI\\ToDeskAI_Desktop.exe",
-    "D:\\todeskai\\ToDesk AI\\ToDeskAI.exe",
-  ]
-  for (const drive of ["C", "D", "E"]) {
-    candidates.push(`${drive}:\\Program Files\\ToDesk AI\\ToDeskAI_Desktop.exe`)
-    candidates.push(`${drive}:\\Program Files (x86)\\ToDesk AI\\ToDeskAI_Desktop.exe`)
+  const names = ["ToDeskAI_Desktop.exe", "ToDeskAI.exe"]
+  const candidates = []
+  // ⚠ 不再写死某个人的 D:\todeskai：它可能装在任意盘符的自定义目录里。
+  //   逐个盘符试 \todeskai\ToDesk AI\、Program Files、Program Files (x86)，全是 existsSync，很快。
+  for (const drive of "CDEFGAB") {
+    for (const name of names) {
+      candidates.push(`${drive}:\\todeskai\\ToDesk AI\\${name}`)
+      candidates.push(`${drive}:\\Program Files\\ToDesk AI\\${name}`)
+      candidates.push(`${drive}:\\Program Files (x86)\\ToDesk AI\\${name}`)
+    }
   }
   const localAppData = process.env.LOCALAPPDATA || ""
-  if (localAppData) candidates.push(join(localAppData, "ToDeskAI", "ToDeskAI_Desktop.exe"))
+  if (localAppData) {
+    for (const name of names) candidates.push(join(localAppData, "ToDeskAI", name))
+  }
   return tryPaths(candidates)
 }
 
@@ -347,21 +352,27 @@ export async function clientLoginAvailable() {
 }
 
 // ---------- 内存扫描兜底（marvis 同款思路，Windows 专属） ----------
+//
+// ⚠ 全部走**异步** execFile：内存扫描可能跑几十秒到几分钟，用 execFileSync 会把
+//   magpie 宿主的事件循环整个卡住（GUI/其它 provider 一起假死）。
 
-import { execFileSync } from "node:child_process"
+import { execFile as execFileCallback } from "node:child_process"
+import { promisify } from "node:util"
 
-export function findClientPids() {
+const execFileAsync = promisify(execFileCallback)
+
+export async function findClientPids({ timeoutMs = 10_000 } = {}) {
   const pids = []
   for (const name of PROCESS_NAMES) {
     try {
-      const out = execFileSync("tasklist", ["/FI", `IMAGENAME eq ${name}`, "/FO", "CSV", "/NH"], {
+      const { stdout } = await execFileAsync("tasklist", ["/FI", `IMAGENAME eq ${name}`, "/FO", "CSV", "/NH"], {
         encoding: "utf8",
         windowsHide: true,
-        timeout: 10_000,
+        timeout: timeoutMs,
       })
-      for (const match of out.matchAll(/"[^"]+","(\d+)"/g)) pids.push(Number(match[1]))
+      for (const match of String(stdout || "").matchAll(/"[^"]+","(\d+)"/g)) pids.push(Number(match[1]))
     } catch {
-      // 没装 / 没跑
+      // 没装 / 没跑 / tasklist 超时
     }
   }
   return pids
@@ -488,25 +499,34 @@ import { mkdtempSync, writeFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 
 /** 扫客户端进程内存，返回 {token, refreshToken, source} */
-export async function scanClientMemory({ pids = findClientPids() } = {}) {
+export async function scanClientMemory({ pids, signal, timeoutMs = 180_000 } = {}) {
   if (process.platform !== "win32") {
     throw new TodeskError("内存扫描只支持 Windows；改用「从本机客户端导入」的磁盘读取或其它登录方式。", { status: 500 })
   }
-  if (!pids.length) return { token: "", refreshToken: "", source: "" }
+  const pidList = Array.isArray(pids) ? pids : await findClientPids()
+  if (!pidList.length) return { token: "", refreshToken: "", source: "" }
 
   const dir = mkdtempSync(join(tmpdir(), "magpie-todeskai-scan-"))
   try {
     writeFileSync(join(dir, "Scan.cs"), SCANNER_CS, "utf8")
     let lastError = ""
-    for (const pid of pids) {
+    for (const pid of pidList) {
+      if (signal?.aborted) throw new TodeskError("已取消", { status: 499 })
       writeFileSync(join(dir, "run.ps1"), ps1(pid), "utf8")
       let base64 = ""
       try {
-        base64 = execFileSync(
+        const { stdout } = await execFileAsync(
           "powershell",
           ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", join(dir, "run.ps1")],
-          { encoding: "utf8", windowsHide: true, timeout: 180_000, maxBuffer: 128 * 1024 * 1024 },
-        ).trim()
+          {
+            encoding: "utf8",
+            windowsHide: true,
+            timeout: timeoutMs,
+            maxBuffer: 128 * 1024 * 1024,
+            ...(signal ? { signal } : {}),
+          },
+        )
+        base64 = String(stdout || "").trim()
       } catch (error) {
         lastError = String(error?.stderr ?? "").trim() || String(error?.message ?? error)
         continue
@@ -530,11 +550,11 @@ export async function scanClientMemory({ pids = findClientPids() } = {}) {
 }
 
 /** 统一入口：磁盘优先，内存兜底 */
-export async function importFromClient() {
+export async function importFromClient({ signal } = {}) {
   const fromDisk = readFromClientDisk()
   if (fromDisk.token || fromDisk.refreshToken) return fromDisk
 
-  const fromMemory = await scanClientMemory()
+  const fromMemory = await scanClientMemory({ signal })
   if (fromMemory.token || fromMemory.refreshToken) return fromMemory
 
   return { token: "", refreshToken: "", source: "", seenLogs: 0 }

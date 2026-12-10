@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { composePrompt, flattenMessages, runOpenClawChat, sessionKeyFor, textOf } from "../src/chat.mjs"
+import { composePrompt, flattenMessages, runOpenClawChat, sessionKeyFor, textOf, textOfChatEvent } from "../src/chat.mjs"
 
 class FakeSocket {
   constructor() {
@@ -211,5 +211,115 @@ test("没有用户消息直接报错，不碰网络", async () => {
         },
       }),
     /没有可发送的用户消息/,
+  )
+})
+
+test("⚠ final 帧的 message.content 是块数组：必须抠出正文，不能回空文本", async () => {
+  // 实测形状（2026-12-10）：{state:"final", message:{content:[{type:"thinking",thinking:"…"},{type:"text",text:"好了"}]}}
+  assert.deepEqual(textOfChatEvent({ message: { content: [{ type: "thinking", thinking: "想一下" }] } }), {
+    text: "",
+    thinking: "想一下",
+  })
+  assert.deepEqual(
+    textOfChatEvent({
+      message: {
+        content: [
+          { type: "thinking", thinking: "想一下" },
+          { type: "text", text: "好了" },
+        ],
+      },
+    }),
+    { text: "好了", thinking: "想一下" },
+  )
+  // 只有块、没有 deltaText 的轮次
+  assert.equal(textOfChatEvent({ state: "final", message: { content: [{ type: "text", text: "只回复两个字" }] } }).text, "只回复两个字")
+})
+
+test("⚠ 块数组里的正文能走完整轮（回归：以前这种轮次返回空字符串）", async () => {
+  const socket = makeGateway({
+    chatEvents: [
+      {
+        sessionKey: "agent:1:test",
+        state: "final",
+        message: {
+          content: [
+            { type: "thinking", thinking: "先想想" },
+            { type: "text", text: "好了" },
+          ],
+        },
+      },
+    ],
+  })
+
+  const deltas = []
+  const reasoning = []
+  const result = await runOpenClawChat({
+    token: "tok_test",
+    messages: [{ role: "user", content: "只回复两个字：好了" }],
+    openSocket: openWith(socket),
+    onDelta: (delta) => deltas.push(delta),
+    onReasoning: (delta) => reasoning.push(delta),
+    timeoutMs: 5000,
+    idleTimeoutMs: 2000,
+  })
+
+  assert.equal(result.text, "好了")
+  assert.deepEqual(deltas, ["好了"])
+  assert.deepEqual(reasoning, ["先想想"])
+})
+
+test("只有思考块、完全没有正文时，思考走 reasoning，不冒充正文", async () => {
+  const socket = makeGateway({
+    chatEvents: [
+      {
+        sessionKey: "agent:1:test",
+        state: "final",
+        message: { content: [{ type: "thinking", thinking: "只有我在想" }] },
+      },
+    ],
+  })
+
+  const deltas = []
+  const reasoning = []
+  const result = await runOpenClawChat({
+    token: "tok_test",
+    messages: [{ role: "user", content: "hi" }],
+    openSocket: openWith(socket),
+    onDelta: (delta) => deltas.push(delta),
+    onReasoning: (delta) => reasoning.push(delta),
+    timeoutMs: 5000,
+    idleTimeoutMs: 2000,
+  })
+
+  assert.equal(result.text, "")
+  assert.deepEqual(deltas, [])
+  assert.deepEqual(reasoning, ["只有我在想"])
+})
+
+test("ack.runStarted=false + 余额不足 → 402，不是 502", async () => {
+  const socket = makeGateway({})
+  socket.replies.set("chat.send", (frame, self) => {
+    self.deliver({
+      type: "res",
+      id: frame.id,
+      ok: true,
+      payload: { runStarted: false, runError: "余额不足，请充值" },
+    })
+  })
+
+  await assert.rejects(
+    () =>
+      runOpenClawChat({
+        token: "tok_test",
+        messages: [{ role: "user", content: "hi" }],
+        openSocket: openWith(socket),
+        timeoutMs: 5000,
+        idleTimeoutMs: 2000,
+      }),
+    (error) => {
+      assert.equal(error.status, 402)
+      assert.equal(error.code, "insufficient_quota")
+      return true
+    },
   )
 })

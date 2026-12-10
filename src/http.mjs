@@ -59,6 +59,7 @@ export async function request(base, path, { token, method = "GET", body, query, 
   const timer = setTimeout(() => controller.abort(new Error(`请求超时（${timeoutMs}ms）`)), timeoutMs)
 
   let response
+  let text
   try {
     response = await httpFetch()(url, {
       method,
@@ -66,6 +67,9 @@ export async function request(base, path, { token, method = "GET", body, query, 
       body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
       signal: controller.signal,
     })
+    // ⚠ 读 body 也要在超时保护里：上游偶发「回了响应头然后卡住」，
+    //   以前 timer 在 finally 就清了，卡住的 body 会一直挂着不返回。
+    text = await response.text().catch(() => "")
   } catch (networkError) {
     throw new TodeskError(`连不上 ${url.host}：${networkError?.message || networkError}`, {
       status: 502,
@@ -76,7 +80,6 @@ export async function request(base, path, { token, method = "GET", body, query, 
     signal?.removeEventListener?.("abort", onAbort)
   }
 
-  const text = await response.text().catch(() => "")
   let payload = null
   try {
     payload = text ? JSON.parse(text) : null

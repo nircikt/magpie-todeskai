@@ -211,8 +211,12 @@ export async function connectCdp(wsUrl) {
  */
 export async function openLoginAndReadToken({
   url = UC_LOGIN_PAGE,
+  // ⚠ uc.todeskai.com 存的是 `ToDesk-Token`，而 ToDesk AI 客户端存的是 `ToDesk-Token-AI`。
+  //   两套键名都要认，否则会「拿到了 token 却丢了 refresh_token」，过期只能重新登录。
   tokenKey = "ToDesk-Token",
+  tokenKeys = ["ToDesk-Token", "ToDesk-Token-AI"],
   refreshKey = "Refresh-Token",
+  refreshKeys = ["Refresh-Token", "Refresh-Token-AI"],
   pollMs = 2000,
   timeoutMs = 300000,
   signal,
@@ -365,15 +369,19 @@ export async function openLoginAndReadToken({
           const entries = Array.isArray(snapshot?.keys) ? snapshot.keys : []
           lastSeen = { keys: entries.map(([key]) => key), title: snapshot?.title || "", href: snapshot?.href || "" }
 
-          const exactToken = entries.find(([key]) => key === tokenKey)?.[1] || ""
-          const exactRefresh = entries.find(([key]) => key === refreshKey)?.[1] || ""
+          const exactToken = entries.find(([key]) => tokenKeys.includes(key))?.[1] || entries.find(([key]) => key === tokenKey)?.[1] || ""
+          const exactRefresh =
+            entries.find(([key]) => refreshKeys.includes(key))?.[1] || entries.find(([key]) => key === refreshKey)?.[1] || ""
           const looseToken =
             entries.find(([key, val]) => /token/i.test(key) && String(val).length >= 20 && !/refresh/i.test(key))?.[1] || ""
+          const looseRefresh =
+            entries.find(([key, val]) => /refresh/i.test(key) && String(val).length >= 20)?.[1] || ""
 
           const token = exactToken || looseToken
           if (token) {
             cleanup()
-            return resolve({ token, refreshToken: exactRefresh, keys: lastSeen.keys })
+            // ⚠ 这里是在 new Promise 的执行器里，用 return 值会被丢掉；必须 resolve
+            return resolve({ token, refreshToken: exactRefresh || looseRefresh, keys: lastSeen.keys })
           }
         }
       } catch {

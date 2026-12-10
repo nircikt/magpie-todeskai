@@ -26,7 +26,7 @@ export const BUILTIN_MODELS = Object.freeze([
   Object.freeze({ id: "glm-5.3-flash", name: "GLM-5.3-Flash", note: "智谱 · 均衡", mult: 0.68, score: 42 }),
   Object.freeze({ id: "qwen3.8-flash", name: "Qwen3.8-Flash", note: "通义 · 最省积分", mult: 0.46, score: 40 }),
   Object.freeze({ id: "step-5-preview", name: "Step-5-Preview", note: "阶跃 · 预览", mult: 1.91, score: 44 }),
-  Object.freeze({ id: "glm-5v-turbo", name: "GLM-5V-Turbo", note: "视觉多模态", mult: 4.36, score: 23 }),
+  Object.freeze({ id: "glm-5v-turbo", name: "GLM-5V-Turbo", note: "视觉模型（本通道只转文字）", mult: 4.36, score: 23 }),
   Object.freeze({ id: "kimi-k2.7-code", name: "Kimi-K2.7-Code", note: "代码专用", mult: 3.52, score: 26 }),
   Object.freeze({ id: "kimi-k3.1-pro", name: "Kimi-K3.1-Pro", note: "长文本 · 深度推理", mult: 6.43, score: 55 }),
 ])
