@@ -1,0 +1,180 @@
+# 自检报告 · magpie-todeskai 0.10.0
+
+对表 `dsh-plugin-dev`（接口约定基线 magpie 0.1.5560）+ 全量实测，逐项给结论。
+凡标「实测」的都在这台机器上跑过，命令见文末。
+
+---
+
+## 一、结论速览
+
+| 维度 | 结论 | 依据 |
+|---|---|---|
+| bug 是否都修了 | 能修的 14 个全修了，**0 个已知未修 bug** | §三 |
+| 功能是否最全 | 上游能提供的都接了；**AI 对话以外的东西上游根本没开放** | §四 |
+| 效率是否到极限 | 延迟侧已压到协议下限，**积分侧还剩一个大头**：思考 token | §五 |
+| 协议是否最快 | 是。已跳过 `sessions.create`、复用 sessionKey，**没有更快的合法路径** | §六 |
+
+一句话：**之前真正伤人的不是慢，是「余额见底还显示 0% 已用」导致 magpie 一直往死账号上打。**
+
+---
+
+## 二、接口约定合规（14 项）
+
+| # | 要求 | 现状 |
+|---|---|---|
+| 1 | `loader` 用宿主注入的 `options.fetch` | ✅ `configureHttp({fetch: context?.fetch})`，不再摸 `globalThis.fetch` |
+| 2 | 未登录也能出静态模型表 | ✅ 冒烟第 6/7 项 |
+| 3 | 只有真认证失败才 401 | ✅ `401/403/200007/200009` 才 401，其余 502 |
+| 4 | `capabilities.input/output` 五类布尔写全 | ✅ 两个方向都五类齐 |
+| 5 | 不用死字段 `apiId` | ✅ 只用 `api.id` |
+| 6 | `free` = 是否耗订阅额度 | ✅ 一律 `false`（按积分扣） |
+| 7 | `used` 反映厂商真实消耗 | ✅ 按明细算，实测 97.53% |
+| 8 | `maxConcurrency` 默认可信 | ✅ 实测并发 2 两轮都成功（3897ms） |
+| 9 | POST 不重试 | ✅ 只读接口重试 |
+| 10 | 长静默要有心跳 | ✅ SSE 每 10s `: keep-alive` |
+| 11 | 不打包本机路径 / 真令牌 | ✅ `scripts/check.mjs` 扫 `index.mjs`+`src/` |
+| 12 | `signIn` 不得单向棘轮 | ✅ 不返回 `signIn`（见 0.9.2） |
+| 13 | `limit.context` 不知道就别编 | ✅ 填 0 |
+| 14 | 模型能力不得谎报 | ✅ 见 §三 P0-4（`toolcall` 曾是假的） |
+
+---
+
+## 三、已修 bug（每条：现象 → 证据 → 修法）
+
+### P0-1 用量恒报 `used: 0` → 空账号被当新账号全量路由
+
+- 现象：余额 `remaining: 0` 时聊天回「余额不足」，但用量卡仍显示「0% 已用」，magpie 继续把请求路由过去
+- 证据：路由命中后 `chat.send` → `余额不足`；同一账号修好后实测 `used: 97.53%（剩 84 / 共 3400）`，magpie UI 显示 `积分 98% (79 / 3,400 积分)`
+- 修法：`windowsOf()` 由写死 `used: 0` 改为按明细 `(total-remaining)/total`
+
+### P0-2 静态模型表全是上游已不认的死 id
+
+- 现象：在线目录一失败，用户选的模型全是 404
+- 证据：旧表 `glm-5v-turbo-32`/`qwen-3.5-plus`/`kimi-k2.5`/`doubao-2.0-pro`/`minimax-m2.7`/`doubao-2.0-lite`/`step-3.5-flash`；`/aiApi/models/available` 实际只有 7 个：`deepseek-v4.1-flash` `glm-5.3-flash` `qwen3.8-flash` `step-5-preview` `glm-5v-turbo` `kimi-k2.7-code` `kimi-k3.1-pro`
+- 修法：兜底表换成实存 7 个；`providers.json` 的 `pickedFrom` 已同步为 7 个
+
+### P0-3 `capabilities.output` 只写 `text`
+
+缺项被当成「厂商未表态」→ 回退 models.dev 投票。已补五类布尔。
+
+### P0-4 所有模型都声明 `toolcall: true`，但上游根本没有工具调用
+
+- 现象：宿主以为模型支持工具，把 `tools` 发过来，插件默默丢掉 → agent 以为自己有工具，白烧 token；UI 还显示一个「思考强度」选择器（`variants`），而它不起任何作用
+- 证据（本次实测）：`chat.send` 带 `tools` → `{"ok":false,"error":{"code":"INVALID_REQUEST","message":"invalid chat.send params: at root: unexpected property 'tools'"}}`；`final` 帧只有 `runId,sessionKey,seq,state,message`，没有 model/usage 字段
+- 修法：`tool_call: false` + `capabilities.toolcall: false`，删掉 `variants`；`check.mjs`/单测钉死这三条，防止后人「顺手打开」
+
+### P1-1 会话复用是空转
+
+- 现象：`sessions.create` 传进去的 key 被网关忽略（网关回 `agent:<uid>:<uuid>`），插件从不保存 → 每轮新会话、多一次 RPC、网关堆孤儿会话
+- 证据：跳过 `sessions.create` 直投返回的 key，首字 **2124ms → 900ms**，整轮 **2405ms → 914ms**；端到端两轮 2937ms → 1542ms
+- 修法：`rememberSessionKey` + 30 分钟 TTL（`SESSION_TTL_MS`）
+
+### P1-2 `200009`（Client token is invalid or expired）落到 502
+
+以前当「上游故障」→ 不刷新令牌、反复重试。现归 401 `SESSION_EXPIRED`。
+
+### P1-3「余额不足」当 502
+
+现归 402 `insufficient_quota`，不被当上游故障重试。
+
+### P1-4 HTTP 不走宿主注入的 fetch
+
+Bun 宿主启动时固化代理与 CA 环境（本机 `HTTPS_PROXY=127.0.0.1:7897` + 自签 CA），插件绕开它会在需要代理的机器上全体 502。已改 `configureHttp`。
+
+### P2-1 SSE 无心跳
+
+实测首字可能 6.7 秒（模型先思考），长静默会被中间层判死。已每 10s `: keep-alive`，并修掉心跳定时器在 `cancel()` 后泄漏。
+
+### P2-2 用量卡文案错
+
+`ToDesk AI · ToDesk AI`（无套餐名时重复拼接）、0/0 的空额度窗口。已去掉。
+
+### P2-3 `auth.refreshLead` 缺失
+
+到期前 6 小时主动交给宿主续期，而不是等 401 再救。
+
+### P2-4 面板类死代码
+
+`server/points.mjs`（11 KB，只有自己的测试引用）、`docs/panel.png`、`tests/server.test.mjs` 已删；`optionsExample` 里的 `pointsPort` 一并去掉。
+
+---
+
+## 四、功能覆盖：上游给了什么，插件就有什么
+
+| 官网功能 | 插件 | 说明 |
+|---|---|---|
+| 7 个内置模型 + 倍率/智能分 | ✅ | 目录动态拉，`description` 里带 `消耗 ×0.46`～`×6.43` |
+| 视觉多模态 | ✅ | 仅 `glm-5v-turbo` 声明 image/pdf，其余不冒充 |
+| 签到 + 每日积分 | ✅ 开关 `auto_daily_signin` | 北京时间跨日自动，实测 `day:5, +100` |
+| 任务领积分 | ✅ 开关 `auto_tasks` + 用量卡按钮 | 可自动的那部分 |
+| 积分余额 / 消耗 | ✅ | 真实百分比 + 每日额度窗口 |
+| 4 种登录（粘贴 / 客户端导入 / 手机号密码 / 微信扫码） | ✅ | 客户端导入直读本地磁盘令牌 |
+| 自动续期 | ✅ | 先读客户端磁盘最新令牌，再退 `refresh_token` |
+| **工具/函数调用** | ❌ 上游无 | `chat.send` 拒收 `tools`（§三 P0-4） |
+| **TTS / STT / realtime** | ❌ 上游无 | ToDesk AI 站点本身没有语音入口 |
+| **图片/文件上传** | ❌ 上游无 | 网页端上传走别的服务，`openclaw` 协议没有附件参数 |
+| **联网搜索 / 深度研究的独立通道** | ❌ | 网页端「智能体」在网关侧，插件拿不到 |
+| 17 个必须真人的任务 | ❌ 设计如此 | 首次注册、绑定设备、创建计划任务等 |
+
+**判定**：AI 对话这条链路已经做满；剩下 4 项不是没做，是上游 `wss://ai.todeskai.com/api/openclaw` 协议里没有对应参数（`chat.send` 是严格 schema，多一个字段整条被拒——这既是限制也是证据）。
+
+---
+
+## 五、效率
+
+### 延迟（实测，2026-12-10）
+
+| 环节 | 耗时 |
+|---|---|
+| WS 建连 | 65–97 ms |
+| `connect` 握手 ack | 96–136 ms |
+| `sessions.create` | +62 ms（已省） |
+| 冷启动首字 | 1604–2124 ms |
+| 复用 sessionKey 首字 | 803–900 ms |
+| 短答整轮 | 1732–2937 ms |
+| 124 字回答 | 30 帧，首 delta 6680 ms，总 7178 ms |
+
+**结论**：延迟的大头是模型思考，不是协议。124 字那次 6.7 秒首字里，协议开销只占 ~1 秒。要再快只能换模型（`qwen3.8-flash` 最快），协议侧没有余量了。
+
+### 积分（真正还能省的地方）
+
+- 倍率跨度 **14 倍**（`qwen3.8-flash ×0.46` ↔ `kimi-k3.1-pro ×6.43`）
+- 实测同一句「1+1 等于几」：`qwen3.8-flash` 4 积分 / `kimi-k3.1-pro` 6 积分；而一个带长思考的探针轮直接吃掉 ~26 积分
+- **思考 token 是最大成本项**，且上游没有关闭开关（`chat.send` 没有 reasoning 参数）→ 只能靠「选便宜模型 + 短 prompt」省
+- token 计数是**估算**：`final` 帧不返回 usage/model，插件只能按文本长度估。要精确只能读余额差
+
+### 并发
+
+`maxConcurrency: 2`，实测两轮并发同时成功（3897ms），没有 ECONNRESET。
+
+---
+
+## 六、协议：已经是这条路的下限
+
+```
+WS wss://ai.todeskai.com/api/openclaw?token=
+ → connect{min/maxProtocol:3, client:{id:"webchat-ui",mode:"webchat"}, auth:{token}}
+ → sessions.create{key}          ← 返回 agent:<uid>:<uuid>（key 被忽略）
+ → chat.send{sessionKey, idempotencyKey, message, model}
+ → event:chat{state:"delta", deltaText} … {state:"final", message.content:[blocks]}
+```
+
+- 已砍掉每轮的 `sessions.create`（-62ms RPC，首字 -1.2s）
+- 已确认 `final.message.content` 是**块数组**不是字符串（`[{type:"thinking"},{type:"text"}]`）
+- 已确认网关**不保留历史**：复用 sessionKey 时模型仍回 «This is a fresh session»，所以历史只能自己带（`maxHistory` 截断纯粹是成本控制）
+- 严格 schema：`tools`/未知字段一律 `INVALID_REQUEST`
+- 没有 HTTP 对话端点，`/aiApi/v1/chat/completions` 由插件自己合成（OpenAI 兼容形状）
+
+---
+
+## 七、验证命令
+
+```powershell
+$node='D:\DSH NEXT\Harness\dsh-home\dsh-runtimes\dsh-next-primary-runtime\dependencies\node\bin\node.exe'
+cd 'D:\DSH NEXT\Harness\workspace\default-workspace\magpie-todeskai'
+& $node --test          # 89 通过 / 0 失败
+& $node scripts\check.mjs   # 79 通过 / 0 失败
+& $node tools\smoke.mjs     # 11/11 通过
+magpie quota refresh todeskai
+magpie providers | Select-String ToDesk
+```

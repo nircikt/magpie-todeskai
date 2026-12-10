@@ -61,8 +61,9 @@ export function composePrompt({ system, turns, maxHistory = 6 }) {
     if (turns.length) parts.push(turns[0].text)
     return parts.join("\n\n")
   }
-  // ⚠ 只带最近 maxHistory 轮：ToDesk 按输入+输出扣积分，完整历史会让长会话越来越贵。
-  //   网关侧会话本身保留上下文，这里再塞全部历史是重复扣费。
+  // ⚠ 只带最近 maxHistory 轮。两个原因：① ToDesk 按输入+输出扣积分，全量历史会让长会话越来越贵；
+  //   ② 实测（2026-12-10）网关**不保留上下文**——复用同一 sessionKey 时模型仍回 «This is a fresh session»，
+  //   所以历史必须自己带；但也没必要全带，截断是纯粹的成本控制。
   const recent = turns.slice(-(maxHistory + 1), -1)
   if (recent.length) {
     const history = recent

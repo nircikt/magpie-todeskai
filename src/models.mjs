@@ -13,12 +13,6 @@ const SDK_PACKAGE = "@ai-sdk/openai-compatible"
 
 const ALL_FALSE = Object.freeze({ text: false, image: false, audio: false, video: false, pdf: false })
 
-const THINK_VARIANTS = Object.freeze({
-  low: Object.freeze({ reasoningEffort: "low" }),
-  medium: Object.freeze({ reasoningEffort: "medium" }),
-  high: Object.freeze({ reasoningEffort: "high" }),
-})
-
 export function modelEntry({ id, name, note, apiId, mult, score, vision = false }) {
   const multiplier = typeof mult === "number" && mult > 0 ? mult : null
   const description = [note, multiplier ? `消耗 ×${multiplier}` : "", score ? `智能 ${score}` : ""]
@@ -30,17 +24,23 @@ export function modelEntry({ id, name, note, apiId, mult, score, vision = false 
     // 上游接受的 id：动态目录的 modelId 可能和展示 id 不同
     api: { id: apiId || id, url: "", npm: SDK_PACKAGE },
     status: "active",
-    variants: THINK_VARIANTS,
+    // ⚠ 不声明 variants：chat.send 的参数是**严格 schema**，多一个字段整条请求被拒
+    //   （实测 `unexpected property 'tools'`），上游没有任何「思考强度」开关，写了也只是让 UI
+    //   选一个不起作用的东西。
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
     // 上游只报「倍率」，不报上下文档位：0 = 未知，绝不凭印象编（编小了 agent 会提前压缩）
     limit: { context: 0, output: 0 },
     // 消耗的是账号积分，不是免费额度
     free: false,
+    // ⚠ 上游**没有工具调用**：chat.send 拒收 tools（实测 INVALID_REQUEST: unexpected property 'tools'），
+    //   声明 true 只会让宿主把 tools 发过来、插件再默默丢掉 → agent 以为自己有工具，白烧 token。
+    tool_call: false,
     modalities: { input: vision ? ["text", "image"] : ["text"], output: ["text"] },
     capabilities: {
       temperature: true,
+      // 上游会把 thinking 块推下来，插件转成 reasoning_content
       reasoning: true,
-      toolcall: true,
+      toolcall: false,
       attachment: vision,
       input: { ...ALL_FALSE, text: true, ...(vision ? { image: true, pdf: true } : {}) },
       // 五类布尔一个不少：缺项会被当成「未表态」

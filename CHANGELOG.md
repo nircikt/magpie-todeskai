@@ -28,12 +28,21 @@
 - **SSE 每 10 秒发 `: keep-alive`**：实测首字可能 6.7 秒（模型先思考），长静默会被中间层判死
 - **`auth.refreshLead = 6h`**：到期前主动交给宿主续期，而不是等 401 再救
 
+### 补（同日二次自检发现）
+
+- **所有模型都谎报 `capabilities.toolcall: true`**：上游 `chat.send` **拒收 tools**——实测
+  `INVALID_REQUEST: at root: unexpected property 'tools'`。宿主以为模型支持工具，把 tools 发过来，插件默默丢掉，
+  agent 以为自己有工具白烧 token。已改 `tool_call:false` + `capabilities.toolcall:false`，并在 check/单测里钉死
+- **删掉 `variants`（low/medium/high 思考强度）**：上游没有这个开关，写了只是让 UI 选一个不起作用的东西
+- **图标改内联 SVG**：`package.json` 的 `magpie.icon` 直接当 `auth.icon`，离线不裂图，读不到才退回官网 favicon
+- `composePrompt` 的注释还在说「网关侧会话本身保留上下文」——实测是反的（复用 sessionKey 时模型回 «This is a fresh session»），已改
+- 新增 `docs/AUDIT.md`：按 `dsh-plugin-dev` 逐条对表 + 全部实测数据（延迟/积分/协议）
 ### 卫生
 
 - 删除 `server/points.mjs`（11 KB，已下线的积分面板后端）与 `docs/panel.png`、`tests/server.test.mjs`
 - `package.json`：`files` 去掉 `server/`，`optionsExample` 去掉已删除的 `pointsPort`，补 `maxHistory` 说明
 - 新增 `scripts/check.mjs`（`npm run check`）：真 import 插件断言契约形状、扫本机路径与真令牌
-- 测试 88/88、冒烟 11/11
+- 测试 89/89、契约自检 79/0、冒烟 11/11
 
 ## 0.9.2 — 2026-12-07
 

@@ -52,6 +52,8 @@ for (const [id, model] of Object.entries(models)) {
   const outputKeys = FIVE.every((k) => typeof model.capabilities?.output?.[k] === "boolean")
   ok(inputKeys && outputKeys, `${id}: capabilities.input/output 五类布尔齐全`)
   ok(model.capabilities?.output?.text === true, `${id}: output.text=true（否则被踢出 chat 列表）`)
+  ok(model.tool_call === false && model.capabilities?.toolcall === false, `${id}: 上游无工具调用，tool_call/toolcall 必须 false`)
+  ok(!("variants" in model), `${id}: 不声明 variants（chat.send 严格 schema，没有思考强度开关）`)
   ok(Array.isArray(model.modalities?.input) && model.modalities.input.length > 0, `${id}: modalities.input 有值`)
   ok(typeof model.limit?.context === "number", `${id}: limit.context 是数字`)
 }

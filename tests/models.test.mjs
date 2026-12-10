@@ -45,6 +45,18 @@ test("视觉模型才声明 image/pdf，纯文本模型不能冒充多模态", (
   assert.equal(catalog["qwen3.8-flash"].capabilities.attachment, false)
 })
 
+test("⚠ 工具调用必须声明 false：上游 chat.send 拒收 tools", () => {
+  for (const [id, model] of Object.entries(fallbackModels())) {
+    assert.equal(model.tool_call, false, `${id} 顶层 tool_call 必须是 false`)
+    assert.equal(model.capabilities.toolcall, false, `${id} capabilities.toolcall 必须是 false`)
+    assert.equal("variants" in model, false, `${id} 不该声明 variants（上游没有思考强度开关）`)
+  }
+  // 在线目录走同一套 modelEntry，不能只在兜底表里对
+  const online = fromAvailableModels([{ modelId: "qwen3.8-flash" }])
+  assert.equal(online["qwen3.8-flash"].tool_call, false)
+  assert.equal(online["qwen3.8-flash"].capabilities.toolcall, false)
+})
+
 test("在线目录：数组、data 包装、字段别名都能认", () => {
   const fromArray = fromAvailableModels([{ modelId: "deepseek-v4.1-flash", name: "DeepSeek-V4.1-Flash" }])
   assert.deepEqual(Object.keys(fromArray), ["deepseek-v4.1-flash"])
