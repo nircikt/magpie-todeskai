@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.18.0 — 2026-12-11
+
+第八轮全面自检（两路独立只读审查 + lead 逐行复核 + 本地替身探针，零付费调用）：修 6 处确认 bug（usage 越界钳死、文本块对齐、200012 误判、CDP 半开握手死等、findPageTarget 无视取消、browser-probe profile 泄漏），补 6 个回归测试与 6 条契约断言。门禁 210 测试 / 151 契约断言全绿。
+
+- **usage 越界钳死**：`remaining>total` / `used<0` / `used>100` 被钳成 0/100，把异常窗口伪装成新账号或已用尽（影响 magpie 账号路由）。改为省略 `used`、保留 `limit/amount` 并在 display 标「数据异常」。两处旧测试对错误行为的断言同步修正。
+- **文本块判据不一致**：`messages.mjs` 放行但 `chat.mjs textOf` 丢掉的“有 type 无 text”块会让整轮正文丢失；抽 `isTextPart` 共用判据，入口即拒。
+- **200012（refresh 未到期）误判 502**：上游业务码被当上游故障触发重试/告警；改 409 `not_due`，保留 `business` 给 `index.refresh()` 吞掉。
+- **CDP 半开握手无超时**：`connectCdp` 只监听 open/error/close，TCP 半开时等到用户 300s 总超时；加 15s（可配）握手超时。
+- **findPageTarget 无视 signal**：取消后仍按 400ms 节奏空等到完整 15s；接 signal 并在每次循环/异常后检查。
+- **browser-probe 只杀 launcher**：Chrome 158 真浏览器成孤儿、profile EBUSY；成功路先 `Browser.close`（≤2.5s）并清 graceTimer。
+
+### 门禁（0.18.0）
+
+- 测试：210 通过 / 0 失败（新增 6 个 round8 用例）。
+- 契约断言：151 通过 / 0 失败（新增 6 条）。
+- 冒烟：无真实上游调用；fake/stub 探针覆盖全部修复点。
+
 ## 0.17.0 — 2026-12-11
 
 第七轮全面自检（两路独立只读审查子代理 `audit7-core` / `audit7-login` + lead 逐行复核 + 本地替身探针，零付费调用）：修 17 处确认 bug（lead 6 + login 路 8 + core 路 3），收敛 5 处怀疑项（死键缓存、选项遮蔽、非文本块混入正文、Browser.close 赛跑定时器、内存扫描零区死循环），补 3 处测试假绿/卫生。门禁 204 测试 / 145 契约断言 / 11 冒烟全绿。

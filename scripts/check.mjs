@@ -183,6 +183,16 @@ ok(/if \(size <= 0\) break;/.test(clientText), "内存扫描 RegionSize 0 不死
 ok(/clearTimeout\(graceTimer\)/.test(browserText), "Browser.close 赛跑定时器赢定后清理")
 ok(/timeoutMs: 12000,\s*idleTimeoutMs: 300/.test(round4Text) && /没有新内容/.test(round4Text), "round4 idle 用例真走 idleWatch 分支（timeoutMs>5s tick）")
 
+// 第八轮：usage 越界不钳死 / 文本块 text 字段对齐 / 200012 非 502 / CDP 握手超时 + signal
+const messagesText = readFileSync(join(root, "src", "messages.mjs"), "utf8")
+const round8Text = readFileSync(join(root, "tests", "round8.test.mjs"), "utf8")
+ok(/remaining < 0 \|\| remaining > total/.test(usageText) && /数据异常/.test(usageText), "usage 越界剩余/用量不钳成 0/100，标数据异常")
+ok(/export function isTextPart/.test(messagesText) && /isTextPart\(part\)/.test(chatText), "messages/chat 共用文本块判据（无 text 字段的块入口就拒）")
+ok(/code === 200012/.test(httpText) && /not_due/.test(httpText), "refresh 未到期 200012 不折成 502 上游故障")
+ok(/openTimer = setTimeout/.test(browserText) && /CDP 握手超时/.test(browserText), "connectCdp 半开握手有超时兜底")
+ok(/export async function findPageTarget\([^)]*signal/.test(browserText) && /signal\?\.aborted/.test(browserText), "findPageTarget 认 signal，取消后不空等完整超时")
+ok(/数据异常/.test(round8Text) && /CDP 握手超时/.test(round8Text), "round8 回归测试覆盖新修行为")
+
 // ---------- 输出 ----------
 for (const line of oks) console.log(`✓ ${line}`)
 for (const line of problems) console.log(`✗ ${line}`)

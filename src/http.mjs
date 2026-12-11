@@ -181,12 +181,14 @@ export async function request(base, path, { token, method = "GET", body, query, 
       // 200009 = Client token is invalid or expired（实测 /user/login/token 的报错码），
       // 200006 = access 过期应续期（web 端拦截器就是拿它触发 refresh 重放），
       // 和 401/200007 一样属于「令牌真的不能用」，其余业务码算上游错（不打死账号）。
+      // 200012 = refresh 还没到期（不是失败）：保留 business 给调用方判，别折成 502 触发上游故障路由。
       const authCode = code === 401 || code === 200006 || code === 200007 || code === 200009
+      const notDue = code === 200012 || code === 200012.0
       const text = messageOf(payload) || `ToDesk 返回 code=${code}`
-      const status = authCode ? 401 : isCreditShortage(text) ? 402 : 502
+      const status = authCode ? 401 : notDue ? 409 : isCreditShortage(text) ? 402 : 502
       throw new TodeskError(text, {
         status,
-        code: status === 401 ? "SESSION_EXPIRED" : status === 402 ? "insufficient_quota" : "upstream_error",
+        code: status === 401 ? "SESSION_EXPIRED" : status === 402 ? "insufficient_quota" : status === 409 ? "not_due" : "upstream_error",
         business: String(code),
       })
     }

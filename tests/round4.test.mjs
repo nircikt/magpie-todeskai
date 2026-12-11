@@ -302,10 +302,11 @@ test("leveldb tombstone：access 键删除记录邻接 refresh JWT 时不把 ref
   assert.equal(extractJwtNearKey(ok, "ToDesk-Token-AI"), accessJwt)
 })
 
-test("每日额度 used 超 100 截断到 100（显示层噪声）", () => {
+test("每日额度 used 超 100 标异常而非钳到 100（第八轮修正）", () => {
   const windows = windowsOf({ balance: null, quota: { daily: { granted: 100, used: 150 } } })
   const daily = windows.find((w) => w.name === "每日免费额度")
-  assert.equal(daily.used, 100)
+  assert.equal(daily.used, undefined)
+  assert.match(daily.display, /数据异常/)
 })
 
 test("调用方取消不污染目录失败缓存：取消后 /models 仍拿 live 目录", async () => {

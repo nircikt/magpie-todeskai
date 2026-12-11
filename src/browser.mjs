@@ -157,14 +157,16 @@ export function readDevToolsActivePort(profileDir) {
  * ⚠ 必须连 **page** target：`Runtime.evaluate` / `Page.*` 在 browser target 上不存在，
  *   连错了只会一直报 "wasn't found"，然后轮询到超时（0.3.0 的坑）。
  */
-export async function findPageTarget(httpEndpoint, { timeoutMs = 15000, urlPrefix = "http" } = {}) {
+export async function findPageTarget(httpEndpoint, { timeoutMs = 15000, urlPrefix = "http", signal } = {}) {
   const startedAt = Date.now()
   while (Date.now() - startedAt < timeoutMs) {
+    if (signal?.aborted) return ""
     try {
       // 单次 fetch 自带超时：端点 accept 但不回应时，裸 fetch 会挂到 undici headersTimeout（~300s），
       // 外圈 deadline 检查走不到，登录 callback 假死（第三轮只修了 CDP 段，漏了这段 HTTP）。
       const remaining = Math.max(200, timeoutMs - (Date.now() - startedAt))
-      const response = await fetch(`${httpEndpoint}/json/list`, { signal: AbortSignal.timeout(Math.min(2000, remaining)) })
+      const signalOptions = signal ? { signal } : {}
+      const response = await fetch(`${httpEndpoint}/json/list`, { ...signalOptions, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(Math.min(2000, remaining))]) : AbortSignal.timeout(Math.min(2000, remaining)) })
       const list = await response.json()
       const pages = (Array.isArray(list) ? list : []).filter(
         (entry) => entry?.type === "page" && String(entry.url || "").startsWith(urlPrefix) && entry.webSocketDebuggerUrl,
@@ -174,6 +176,7 @@ export async function findPageTarget(httpEndpoint, { timeoutMs = 15000, urlPrefi
     } catch {
       // 端口还没起好，继续等
     }
+    if (signal?.aborted) return ""
     await new Promise((resolve) => setTimeout(resolve, 400))
   }
   return ""
@@ -182,7 +185,7 @@ export async function findPageTarget(httpEndpoint, { timeoutMs = 15000, urlPrefi
 let cdpSeq = 0
 
 /** 最简 CDP 客户端：连上后发 method/params，按 id 对回应 */
-export async function connectCdp(wsUrl) {
+export async function connectCdp(wsUrl, { timeoutMs = 15000 } = {}) {
   const socket = new WebSocket(wsUrl)
   const pending = new Map()
   let closed = false
@@ -190,10 +193,13 @@ export async function connectCdp(wsUrl) {
   let rejectOpen = null
   // close/error 监听必须在 await open **之前**挂：open+close 同 tick 到达时
   // 后挂的监听会错过 close，send 白等满 15s（第四轮探针实测）。
+  let openTimer = null
   const openPromise = new Promise((resolve, reject) => {
     rejectOpen = reject
+    openTimer = setTimeout(() => reject(new Error(`CDP 握手超时（${timeoutMs}ms）`)), timeoutMs)
     socket.addEventListener("open", () => {
       opened = true
+      clearTimeout(openTimer)
       resolve()
     }, { once: true })
   })
@@ -202,6 +208,7 @@ export async function connectCdp(wsUrl) {
   //   遗留 timer 还会在宿主里白活 15s。
   const rejectAll = (error) => {
     closed = true
+    clearTimeout(openTimer)
     if (!opened) rejectOpen?.(error)
     for (const entry of pending.values()) {
       clearTimeout(entry.timer)
@@ -455,7 +462,7 @@ export async function openLoginAndReadToken({
 
       // 2) 找 page target 并连上（连 browser target 拿不到 Runtime.evaluate）
       if (!cdp) {
-        const pageWs = await findPageTarget(httpEndpointOf(browserWs))
+        const pageWs = await findPageTarget(httpEndpointOf(browserWs), { signal })
         // 取消可能落在 findPageTarget 在途时：cleanup 先跑（那时 cdp 还是 null），
         // 这里不复查就会给 cdp 赋一个再也没人关的连接（第七轮 L7-3 孤儿连接实证）
         if (settled) return

@@ -5,7 +5,17 @@
 // 图片 / PDF / 音频块没有地方放，压平过程会把它们丢掉。
 // 「贴图成功、模型看不见」是最难查的坑，所以宁可当场 400 明说。
 
+// 与 chat.mjs textOf 共用的文本块判据：只有这些类型会把 .text 送进 prompt。
+// refusal / tool_use 等块虽可能带 text 字段，但语义不是用户正文，入口必须拒掉。
 const TEXT_TYPES = new Set(["text", "input_text", "output_text", ""])
+
+export function isTextPart(part) {
+  if (typeof part === "string") return true
+  if (!part || typeof part !== "object") return false
+  const type = String(part.type || "").toLowerCase()
+  return TEXT_TYPES.has(type) && typeof part.text === "string"
+}
+
 
 /**
  * 找第一条消息里的非文本内容块。
@@ -17,9 +27,11 @@ export function findNonTextPart(messages) {
     const content = message?.content
     if (!Array.isArray(content)) continue
     for (const part of content) {
+      if (typeof part === "string") continue
       if (!part || typeof part !== "object") continue
       const type = String(part.type || "").toLowerCase()
       if (!TEXT_TYPES.has(type)) return type
+      if (typeof part.text !== "string") return type || "non_text"
     }
   }
   return ""

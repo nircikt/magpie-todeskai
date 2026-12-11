@@ -95,6 +95,18 @@ async function main() {
   console.log(`✓ 写入并读回: token=${String(parsed.t).slice(0, 12)}… refresh=${String(parsed.r).slice(0, 12)}…`)
 
   await cdp.send("Runtime.evaluate", { expression: `localStorage.removeItem("ToDesk-Token"); localStorage.removeItem("Refresh-Token"); "ok"`, returnByValue: true })
+  // 先关真浏览器再删 profile：child.kill 只杀 launcher（Chrome 158 实测），
+  // 否则 rmSync 撞 EBUSY、孤儿进程留在后台（与 src/browser.mjs 成功路同款修法）
+  try {
+    let graceTimer = null
+    await Promise.race([
+      cdp.send("Browser.close").catch(() => { }),
+      new Promise((resolve) => {
+        graceTimer = setTimeout(resolve, 2500)
+      }),
+    ])
+    clearTimeout(graceTimer)
+  } catch { }
   cdp.close()
   console.log("✓ 全链路可用（连页面 → evaluate → 读 localStorage）")
 }

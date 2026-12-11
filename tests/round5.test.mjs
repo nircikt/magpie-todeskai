@@ -225,13 +225,15 @@ test("业务码 200006（access 过期应续期）映射 401 交宿主 refresh",
   }
 })
 
-test("每日 used 三路统一钳 [0,100]：usedPercentage=150 / used=-5", () => {
+test("每日 used 越界不钳成 100/0：标数据异常且省略 used（第八轮修正）", () => {
   const over = windowsOf({ quota: { dailyUsage: { usedPercentage: 150, granted: 100 } } })
   const dailyOver = over.find((w) => w.name === "每日免费额度")
-  assert.equal(dailyOver.used, 100)
+  assert.equal(dailyOver.used, undefined)
+  assert.match(dailyOver.display, /数据异常/)
   const neg = windowsOf({ quota: { dailyUsage: { used: -5, granted: 100 } } })
   const dailyNeg = neg.find((w) => w.name === "每日免费额度")
-  assert.equal(dailyNeg.used, 0)
+  assert.equal(dailyNeg.used, undefined)
+  assert.match(dailyNeg.display, /数据异常/)
 })
 
 test("checkin：daily 节流文案「请勿重复提交」记失败而非已领；signin 嵌套 points 认得", async () => {

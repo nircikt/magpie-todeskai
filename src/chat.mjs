@@ -15,6 +15,7 @@
 import { readFileSync } from "node:fs"
 import { createHash } from "node:crypto"
 
+import { isTextPart } from "./messages.mjs"
 import { TodeskError, isAuthMessage, isModelLevelMessage, isRateLimitMessage, withCreditHint } from "./errors.mjs"
 import { isCreditShortage } from "./http.mjs"
 import { upstreamIdOf } from "./models.mjs"
@@ -47,12 +48,8 @@ export function textOf(message) {
   if (Array.isArray(content)) {
     return content
       .map((part) => {
-        if (typeof part === "string") return part
-        // ⚠ 与 messages.mjs 的 TEXT_TYPES 对齐：input_text/output_text 也是纯文本块，
-        //   入口放行它们到这里却被丢掉 → 整条消息静默变空、甚至误报 400（第七轮 L-3）
-        const kind = String(part?.type || "")
-        if ((kind === "text" || kind === "input_text" || kind === "output_text") && typeof part.text === "string") return part.text
-        return ""
+        if (!isTextPart(part)) return ""
+        return typeof part === "string" ? part : part.text
       })
       .filter(Boolean)
       .join("\n")
