@@ -193,6 +193,18 @@ ok(/openTimer = setTimeout/.test(browserText) && /CDP 握手超时/.test(browser
 ok(/export async function findPageTarget\([^)]*signal/.test(browserText) && /signal\?\.aborted/.test(browserText), "findPageTarget 认 signal，取消后不空等完整超时")
 ok(/数据异常/.test(round8Text) && /CDP 握手超时/.test(round8Text), "round8 回归测试覆盖新修行为")
 
+// 第九轮：已领失败文案 / 积分回显 / CDP 超时清 socket / CLI 退出码
+const tasks9Text = readFileSync(join(root, "src", "tasks.mjs"), "utf8")
+const round9Text = readFileSync(join(root, "tests", "round9.test.mjs"), "utf8")
+const round9CdpText = readFileSync(join(root, "tests", "round9-cdp.test.mjs"), "utf8")
+const autoPointsText = readFileSync(join(root, "tools", "auto-points.mjs"), "utf8")
+ok(/isAlreadyClaimedMessage/.test(tasks9Text) && /失败\|错误\|异常\|繁忙/.test(tasks9Text), "签到/积分已领文案排除失败词，不把真失败记成已领")
+ok(/isAlreadyClaimedMessage/.test(indexText) && /report\.claims\?\.granted/.test(indexText), "action/checkin 用 points_granted 兜底 earned 缓存")
+ok(/rejectAll\(new Error\(`CDP 握手超时/.test(browserText) && /socket\.close\(\)/.test(browserText), "connectCdp 握手超时主动关半开 socket")
+ok(/abortPending\(\)/.test(browserText) && /closePromise/.test(browserText), "Browser.close 竞态收掉在途 send 的 timer")
+ok(/process\.exit\(failed \? 1 : 0\)/.test(autoPointsText), "auto-points --signin 真失败退出 1，不再恒定 0")
+ok(/今日已领取失败/.test(round9Text) && /closedCalls/.test(round9CdpText), "round9 回归覆盖已领失败文案与 CDP 超时关 socket")
+
 // ---------- 输出 ----------
 for (const line of oks) console.log(`✓ ${line}`)
 for (const line of problems) console.log(`✗ ${line}`)

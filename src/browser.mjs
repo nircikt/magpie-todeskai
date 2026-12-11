@@ -194,18 +194,6 @@ export async function connectCdp(wsUrl, { timeoutMs = 15000 } = {}) {
   // close/error 监听必须在 await open **之前**挂：open+close 同 tick 到达时
   // 后挂的监听会错过 close，send 白等满 15s（第四轮探针实测）。
   let openTimer = null
-  const openPromise = new Promise((resolve, reject) => {
-    rejectOpen = reject
-    openTimer = setTimeout(() => reject(new Error(`CDP 握手超时（${timeoutMs}ms）`)), timeoutMs)
-    socket.addEventListener("open", () => {
-      opened = true
-      clearTimeout(openTimer)
-      resolve()
-    }, { once: true })
-  })
-  // ⚠ socket 关闭/出错必须 reject 所有 pending 并清掉它们的 timer：否则用户中途关窗口时
-  //   poll 里的 await cdp.send 永不返回，timeoutMs 检查走不到，登录 callback 假死；
-  //   遗留 timer 还会在宿主里白活 15s。
   const rejectAll = (error) => {
     closed = true
     clearTimeout(openTimer)
@@ -216,6 +204,25 @@ export async function connectCdp(wsUrl, { timeoutMs = 15000 } = {}) {
     }
     pending.clear()
   }
+  const openPromise = new Promise((resolve, reject) => {
+    rejectOpen = reject
+    socket.addEventListener("open", () => {
+      if (closed) return // 超时后晚到的 open 不能再把半开连接复活（第九轮 P1）
+      opened = true
+      clearTimeout(openTimer)
+      resolve()
+    }, { once: true })
+  })
+  openTimer = setTimeout(() => {
+    // ⚠ 握手超时不能只 reject promise：半开 socket 继续占着 fd，晚到的 open 还会把
+    // readyState 翻成 1，调用方却已经收到失败 → 连接泄漏且状态自相矛盾（第九轮 P1）。
+    rejectAll(new Error(`CDP 握手超时（${timeoutMs}ms）`))
+    try {
+      socket.close()
+    } catch {
+      // ignore
+    }
+  }, timeoutMs)
   socket.addEventListener("close", () => rejectAll(new Error("CDP 连接已关闭")))
   socket.addEventListener("error", () => rejectAll(new Error("CDP 连接出错")))
   socket.addEventListener("message", (event) => {
@@ -262,6 +269,15 @@ export async function connectCdp(wsUrl, { timeoutMs = 15000 } = {}) {
       } catch {
         // ignore
       }
+    },
+    // 关闭竞态用：graceTimer 先赢时主动清掉在途 send 的 15s timer/pending，
+    // 否则短命 CLI 会被残留定时器吊住、pending 永远不 settle（第九轮 P2）。
+    abortPending() {
+      for (const entry of pending.values()) {
+        clearTimeout(entry.timer)
+        entry.reject(new Error("CDP 连接已关闭"))
+      }
+      pending.clear()
     },
   }
 }
@@ -351,15 +367,18 @@ export async function openLoginAndReadToken({
       if (!cdp || cdp.closed) return
       // 赛跑定时器赢定后要清：不清的话短命进程白活 ≤2.5s（与第七轮 L-1 同类）
       let graceTimer = null
+      const closePromise = cdp.send("Browser.close").catch(() => {})
       try {
         await Promise.race([
-          cdp.send("Browser.close"),
+          closePromise,
           new Promise((resolve) => {
             graceTimer = setTimeout(resolve, 2500)
           }),
         ])
       } catch {}
       clearTimeout(graceTimer)
+      // graceTimer 先赢时 closePromise 还挂着 15s timer/pending，主动收掉（第九轮 P2）
+      cdp.abortPending()
     }
 
     const cleanup = (keepAlive = false) => {

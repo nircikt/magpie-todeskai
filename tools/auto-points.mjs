@@ -6,7 +6,7 @@
 import { readFromClientDisk } from "../src/client.mjs"
 import { maskToken } from "../src/credential.mjs"
 import { autoRunAll } from "../src/automation.mjs"
-import { claimDaily, claimSignIn } from "../src/tasks.mjs"
+import { claimDaily, claimSignIn, isAlreadyClaimedMessage } from "../src/tasks.mjs"
 
 const found = readFromClientDisk()
 if (!found.token) {
@@ -20,9 +20,16 @@ const token = found.token
 if (process.argv.includes("--signin")) {
   const daily = await claimDaily({ token })
   const signin = await claimSignIn({ token })
-  console.log(`每日积分：${daily.ok ? "✓" : `✗ ${daily.error}`}`)
-  console.log(`签到：${signin.ok ? "✓" : "· 今天已签或 " + signin.error}`)
-  process.exit(0)
+  // 别把所有失败都写成「今天已签或 …」：真失败必须退出非 0，自动化才能区分（第九轮 P2）。
+  const line = (label, result) => {
+    if (result.ok) return `${label}：✓`
+    if (isAlreadyClaimedMessage(result.error)) return `${label}：· 今天已签或已领过`
+    return `${label}：✗ ${result.error}`
+  }
+  console.log(line("每日积分", daily))
+  console.log(line("签到", signin))
+  const failed = [daily, signin].some((r) => !r.ok && !isAlreadyClaimedMessage(r.error))
+  process.exit(failed ? 1 : 0)
 }
 
 const skipGrind = process.argv.includes("--no-grind")

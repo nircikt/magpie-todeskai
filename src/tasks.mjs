@@ -103,6 +103,13 @@ export async function claimAllTasks({ token, signal, only = [], exclude = [] } =
   }
 }
 
+/** 上游「已领过」文案判据（排除「已领取失败」这类真失败），供 checkin 与 claimConfirmed 共用 */
+export function isAlreadyClaimedMessage(value) {
+  const msg = String(value || "")
+  const failed = /失败|错误|异常|繁忙|重试|error|failed|busy|try\s*again/i.test(msg)
+  return !failed && /今日已领|已领取|already\s*(claimed|checked|received|signed)/i.test(msg)
+}
+
 /** 200 信封要有正向确认才算 ok（第七轮 L7-4）：data:null/{} 无积分、无成功标志 = 未确认。
  *  误报失败的代价只是宿主当天重试（「今日已领」幂等分支无副作用）；
  *  误报成功会让 magpie 把当天记成已完成，真失败被永久跳过。 */
@@ -113,9 +120,12 @@ export function claimConfirmed(result) {
     const numeric = Number(result[key])
     if (Number.isFinite(numeric) && numeric > 0) return true
   }
-  // 「今日已领」是幂等终态，也算确认（success:false + msg 今日已领取 是真实上游形状）
+  // 「今日已领」是幂等终态，也算确认（success:false + msg 今日已领取 是真实上游形状）。
+  // ⚠ 失败文案里也会带「已领取」三个字（实测「今日已领取失败：服务器繁忙」），
+  //   必须排除失败/错误词，否则真失败被当已领放行 → magpie 记完成、当天不再重试即断签（第九轮 B-1）。
   const msg = String(result.msg || result.message || "")
-  return /今日已领|已领取|already\s*(claimed|checked|received|signed)/i.test(msg)
+  const failed = /失败|错误|异常|繁忙|重试|error|failed|busy|try\s*again/i.test(msg)
+  return !failed && /今日已领|已领取|already\s*(claimed|checked|received|signed)/i.test(msg)
 }
 
 export async function claimDaily({ token, signal }) {

@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.19.0 — 2026-12-11
+
+第九轮全面自检（两路独立只读审查 + lead 逐行复核 + 本地替身探针，零付费调用）：修 4 处确认 bug（签到/领积分「已领取失败」误判为已领、 earned 缓存导致加分回显 +0、CDP 握手超时半开 socket 泄漏、CLI --signin 真失败仍 exit 0），另修 1 处 P2（Browser.close 竞态残留 timer）；补 6 个回归测试与 6 条契约断言。门禁 216 测试 / 157 契约断言全绿。
+
+- **已领失败误判为已领**：`claimConfirmed` 与 `index.checkin` 的「今日已领/already claimed」正则无否定词约束，`{"code":200,"success":false,"msg":"今日已领取失败：服务器繁忙"}` 被判幂等成功 → magpie 记当天已完成、真失败永不再试。抽 `isAlreadyClaimedMessage` 统一判据，排除失败/错误/异常/繁忙/busy 等词。
+- **加分回显 +0**：`action()`/`checkin()` 只按 `report.after - report.before` 算积分，服务端 earned 列表缓存未刷新时明明 `points_granted=10` 却显示「没有新增积分」。改用 `max(账本差, claims.granted)` 兜底。
+- **CDP 握手超时 socket 泄漏**：0.18.0 新增的 openTimer 只 reject promise，不关 socket、不置 closed；半开连接晚到 open 还会翻 `readyState=1`。超时回调改为 `rejectAll + socket.close()`，晚到 open 直接忽略。
+- **Browser.close 竞态残留 timer**：graceTimer 赢时 `cdp.send("Browser.close")` 内部 15s timer/pending 没取消；给 CDP 对象加 `abortPending()`，race 后主动收掉。
+- **CLI --signin 恒 exit 0**：`tools/auto-points.mjs` 把任何失败都打印成「今天已签或 …」且无条件 exit 0，自动化把失败当成功。改用共用已领判据区分真失败，真失败 exit 1。
+
+### 门禁（0.19.0）
+
+- 测试：216 通过 / 0 失败（新增 6 个 round9 用例）。
+- 契约断言：157 通过 / 0 失败（新增 6 条）。
+- 冒烟：无真实上游调用；fake/stub 探针覆盖全部修复点。
+
 ## 0.18.0 — 2026-12-11
 
 第八轮全面自检（两路独立只读审查 + lead 逐行复核 + 本地替身探针，零付费调用）：修 6 处确认 bug（usage 越界钳死、文本块对齐、200012 误判、CDP 半开握手死等、findPageTarget 无视取消、browser-probe profile 泄漏），补 6 个回归测试与 6 条契约断言。门禁 210 测试 / 151 契约断言全绿。

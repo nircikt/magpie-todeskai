@@ -24,7 +24,7 @@ import { findNonTextPart } from "./src/messages.mjs"
 import { flagOf, optionsOf } from "./src/options.mjs"
 import { readUsage } from "./src/usage.mjs"
 import { autoRunAll } from "./src/automation.mjs"
-import { claimDaily, claimSignIn } from "./src/tasks.mjs"
+import { claimDaily, claimSignIn, isAlreadyClaimedMessage } from "./src/tasks.mjs"
 
 const PROVIDER_SDK = "@ai-sdk/openai-compatible"
 
@@ -897,8 +897,8 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
             try {
               const signin = await claimSignIn({ token })
               const data = signin?.result || signin?.data || signin || {}
-              const alreadyThere = /今日已领|already/i.test(
-                String(signin?.error || data?.error || data?.msg || signin?.msg || ""),
+              const alreadyThere = isAlreadyClaimedMessage(
+                signin?.error || data?.error || data?.msg || signin?.msg || "",
               )
               if (signin?.ok === false) {
                 // 失败原因要如实说出来：以前一律写「今日已签到」，令牌过期也显示已签到
@@ -935,8 +935,8 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
               const daily = await claimDaily({ token })
               const dailyData = daily?.result || daily?.data || daily || {}
               // ⚠ 别认裸「重复」：节流文案「系统繁忙，请勿重复提交」会被记成「已领过」，当天永久跳过
-              const alreadyDaily = /今日已领|已领取|already\s*(claimed|checked|received|signed)/i.test(
-                String(daily?.error || dailyData?.error || dailyData?.msg || ""),
+              const alreadyDaily = isAlreadyClaimedMessage(
+                daily?.error || dailyData?.error || dailyData?.msg || "",
               )
               if (daily?.ok === false) {
                 if (alreadyDaily) {
@@ -968,7 +968,13 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
             attempts += 1
             try {
               const report = await autoRunAll({ token, skipSignIn: true, maxConversationTurns: 6 })
-              const gained = Math.max(0, Number(report.after || 0) - Number(report.before || 0))
+              // 服务端 earned 列表有缓存（实测 leave granted=10 / earned 0→0）；单靠账本差会报 +0，
+              // 用任务接口明确回执的 points_granted 兜底，避免用户已领到积分却被告知没领到（第九轮 B-2）。
+              const gained = Math.max(
+                0,
+                Number(report.after || 0) - Number(report.before || 0),
+                Number(report.claims?.granted || 0),
+              )
               claimedCredit += gained
               notes.push(`自动任务 +${gained}（${report.before}→${report.after}）`)
             } catch (error) {
@@ -1009,7 +1015,13 @@ export const TodeskPlugin = async (context = {}, pluginOptions) => {
             skipSignIn: true,
             maxConversationTurns: 6,
           })
-          const gained = Number(report.after || 0) - Number(report.before || 0)
+          // 服务端 earned 列表有缓存（实测 granted=10 / earned 0→0）；单靠账本差会报「没有新增积分」，
+          // 用任务接口明确回执的 points_granted 兜底（与 checkin 同款修法，第九轮 B-2）。
+          const gained = Math.max(
+            0,
+            Number(report.after || 0) - Number(report.before || 0),
+            Number(report.claims?.granted || 0),
+          )
           const remainingText = report.remainingTasks?.length
             ? `；还剩 ${report.remainingTasks.length} 项需真人/设备`
             : ""
